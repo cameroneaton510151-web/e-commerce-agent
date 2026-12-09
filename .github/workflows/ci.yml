@@ -1,0 +1,76 @@
+name: regression
+
+# 本地与 CI 走同一份用例：CI 只负责起 Redis 5.x、装好二开的 celery，
+# 然后执行和 02_测试与压测\run_regression.ps1 完全相同的 pytest 命令。
+# 之所以必须用 Redis 5.0.x，是因为 redis_lua_compat 这个补丁本身就是
+# 为 5.x 缺 ZADD ... GT / ZRANGE BYSCORE REV 而存在的，换高版本等于没测。
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: regression-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+
+    services:
+      redis:
+        image: redis:5.0.14
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+
+    env:
+      REDIS_URL: redis://127.0.0.1:6379/0
+      COMPAT_TEST_REDIS_URL: redis://127.0.0.1:6379/15
+      DB_BACKEND: sqlite
+      PYTHONUTF8: '1'
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 准备 Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: 01_项目源码/requirements.txt
+
+      - name: 安装依赖（celery/kombu 用本地二源码覆盖官方包）
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r 01_项目源码/requirements.txt
+          # 官方 celery 包会覆盖二开代码，必须最后从源码目录 editable 安装
+          pip install -e 00_运行环境/celery-5.7.0-src
+          python -c "import celery, kombu, redis; print('celery', celery.__version__, celery.__file__); print('kombu', kombu.__version__); print('redis', redis.__version__)"
+
+      - name: 确认 Redis 版本是 5.x
+        run: |
+          sudo apt-get install -y redis-tools >/dev/null
+          redis-cli -h 127.0.0.1 -p 6379 info server | grep redis_version
+
+      - name: 执行全量用例
+        working-directory: 02_测试与压测
+        run: |
+          mkdir -p reports
+          python -X utf8 -m pytest . -q --no-header -p no:cacheprovider \
+            --junitxml=reports/junit.xml
+
+      - name: 上传测试报告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-report
+          path: 02_测试与压测/reports/junit.xml
+          if-no-files-found: warn

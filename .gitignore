@@ -24,6 +24,10 @@ htmlcov/
 .mypy_cache/
 .ruff_cache/
 
+# ---------- 回归脚本产物（junit / 运行日志，随时可重跑生成） ----------
+02_测试与压测/_reports/
+02_测试与压测/reports/
+
 # ---------- 虚拟环境（体积 360MB+，用 requirements.txt 重建） ----------
 00_运行环境/python虚拟环境/
 .venv/
