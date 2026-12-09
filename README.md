@@ -27,7 +27,7 @@
 |---|---|
 | `00_运行环境` | Python 3.11.8 虚拟环境、依赖清单、环境安装脚本 |
 | `01_项目源码` | FastAPI 应用：`main.py`、`api/`、`agent/`、`tasks/`（Celery 定时任务）、`db.py`、`cache_utils.py`、`config.py`、单元测试 |
-| `02_测试与压测` | `http_e2e.py`（HTTP 端到端）、`ui_smoke.py`（前端自检）、`压测.py`（6 场景并发压测）、`test_core_logic.py`（单元测试） |
+| `02_测试与压测` | `一键回归测试.bat` / `run_regression.ps1`（全量回归入口）、`http_e2e.py`（HTTP 端到端）、`ui_smoke.py`（前端自检）、`压测.py`（6 场景并发压测）、`test_core_logic.py`（单元测试）、`test_auth.py`（鉴权）、`test_cancel_timeout_e2e.py`（超时取消）、`test_celery_traced_task.py`（二开任务分支）、`test_redis_lua_compat_concurrency.py`（Redis 5.x 补丁并发压测）、`test_worker_real_e2e.py`（Celery worker 真机链路）、`e2e_tasks.py`（真机链路配套任务） |
 | `03_数据` | SQLite 降级库 `电商数据库.db`、种子脚本 `seed_products.py` |
 | `04_文档` | `运行与验收报告.md`、`压测报告.md`、`images/` 三张真实页面截图 |
 | `05_前端页面` | `index.html` + `style.css` + `app.js`（原生 JS，无构建），挂载于 `/ui` |
@@ -38,7 +38,8 @@
 |---|---|
 | HTTP 端到端（`http_e2e.py`） | **PASS=19 / FAIL=0** |
 | 前端自检（`ui_smoke.py`） | **PASS=34 / FAIL=0** |
-| 单元测试 | **27 passed** |
+| 单元测试（`test_core_logic.py`） | **27 passed** |
+| 全量回归（`pytest` 全部用例，含二开任务分支 / Redis 补丁并发 / worker 真机链路） | **124 passed**（1 warning，13.5~14.5 s，视 Redis 探活耗时） |
 | 并发压测（6 场景） | 2600+ 请求，**0 个 5xx**，未超卖、幂等有效 |
 | 缓存命中率 | **97.0%**（Redis，穿透等于理论下限） |
 | 混合负载吞吐 | QPS **190.6**、P95 **75.6 ms**（MySQL，对比 SQLite 19.1 / 2081 ms） |
@@ -55,6 +56,19 @@ Web 服务之外再开两个窗口，双击即可：
 前提：Redis 必须运行，broker 与结果后端均为 `redis://127.0.0.1:6380/0`。不开这两个窗口不影响主业务，只是超时订单不会自动取消。
 
 ## 复跑测试
+
+**一条命令跑完全部用例（推荐）**：双击项目根目录的 **`一键回归测试.bat`**，或命令行调用：
+
+```bat
+cd /d C:\Users\吕世聪\Desktop\电商项目
+一键回归测试.bat                            rem 全量（当前 124 项）
+一键回归测试.bat -Keyword auth              rem 只跑名称/内容匹配关键字的用例
+一键回归测试.bat -SkipEnvCheck -OpenReport  rem 跳过环境预检，跑完自动打开报告
+```
+
+脚本会预检 Python / pytest / Redis 端口 → 执行 `02_测试与压测` 下所有 `test_*.py` → 汇总 tests / failures / errors / skipped → 生成 `02_测试与压测\_reports\junit.xml` 与带时间戳日志。退出码 **0 = 通过 / 1 = 有失败 / 2 = 环境不满足**。Redis 未启动时不直接判失败：真机链路与 Redis 压测自动跳过（skip），其余用例照常给结论。
+
+**单独跑某个脚本**：
 
 ```bat
 cd /d C:\Users\吕世聪\Desktop\电商项目
@@ -74,7 +88,9 @@ cd 02_测试与压测
 ..\00_运行环境\python虚拟环境\Scripts\python.exe -m pytest test_core_logic.py -q
 ```
 
-三个测试脚本均自动选空闲端口、使用独立测试库（MySQL 为 `dianshang_e2e`，SQLite 为 `_e2e_临时.db`），跑完自动清理，**不污染正式库**。
+上述脚本均自动选空闲端口、使用独立测试库（MySQL 为 `dianshang_e2e`，SQLite 为 `_e2e_临时.db`），跑完自动清理，**不污染正式库**。真机链路用例（`test_worker_real_e2e.py`）同样自建临时库 + 专用队列 `e2e_q_<run_id>`，不碰正式库、不干扰正在运行的 worker。
+
+远程 CI：`.github\workflows\ci.yml` 在 push / PR 时用同一套 pytest 命令跑全量，Redis 固定为 **5.0.14** service——兼容补丁本身就是为 5.x 缺 `ZADD ... GT` 而存在，换高版本等于没测。
 
 ## 配置说明
 

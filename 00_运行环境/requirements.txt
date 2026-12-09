@@ -1,11 +1,18 @@
+# 环境层依赖清单：与 01_项目源码/requirements.txt 保持一致（两处版本必须同步改）
+# 安装顺序（celery/kombu 是二开过的，官方包会覆盖，必须先装清单再装源码）：
+#   00_运行环境\python虚拟环境\Scripts\python.exe -m pip install -r 00_运行环境\requirements.txt
+#   00_运行环境\python虚拟环境\Scripts\python.exe -m pip install -e 00_运行环境\celery-5.7.0-src
 fastapi==0.115.0
 uvicorn[standard]==0.30.6
 pydantic==2.9.2
 sqlalchemy==2.0.35
 pymysql==1.1.1
 cryptography==43.0.1
-redis==5.1.1
-celery==5.4.0
+redis==8.2.0
+python-dotenv==1.2.4
+# celery/kombu 见上方说明：必须从 00_运行环境/celery-5.7.0-src 用 pip install -e 安装
+celery==5.7.0
+kombu==5.7.0
 langgraph==0.2.39
 langchain-core==0.3.15
 openai==1.51.2
