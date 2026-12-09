@@ -5,8 +5,10 @@ sqlalchemy==2.0.35
 pymysql==1.1.1
 cryptography==43.0.1
 redis==8.2.0
-celery==5.4.0
-kombu==5.3.7
+python-dotenv==1.2.4
+# celery 必须从 00_运行环境/celery-5.7.0-src 用 pip install -e 安装（已二开），不要用官方包覆盖
+celery==5.7.0
+kombu==5.7.0
 langgraph==0.2.39
 langchain-core==0.3.15
 openai==1.51.2

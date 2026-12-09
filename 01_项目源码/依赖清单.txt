@@ -18,9 +18,16 @@ cryptography==43.0.1
 # ---- 缓存 ----
 redis==8.2.0
 
+# ---- 配置 ----
+python-dotenv==1.2.4
+
 # ---- 异步任务 ----
-celery==5.4.0
-kombu==5.3.7
+# Celery 已升级到 5.7.0 并对源码做了二开（幂等去重 / 链路追踪 / Redis 版 beat），
+# 注意：不要直接 pip install celery==5.7.0，官方包会覆盖掉二开代码。
+# 正确做法是从随仓库提交的本地源码安装：
+#   pip install -e 00_运行环境\celery-5.7.0-src
+celery==5.7.0
+kombu==5.7.0
 
 # ---- Agent 编排 ----
 langgraph==0.2.39
