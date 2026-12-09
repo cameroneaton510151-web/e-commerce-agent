@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI 电商平台 · 前端演示</title>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">AI</span>
+      <div>
+        <h1>AI 电商平台</h1>
+        <p class="sub">交易链路 · 智能导购 · 并发安全</p>
+      </div>
+    </div>
+    <div class="statusbar" id="statusbar">
+      <span class="pill" id="pill-db">数据库检测中…</span>
+      <span class="pill" id="pill-cache">缓存检测中…</span>
+      <span class="pill" id="pill-llm">大模型检测中…</span>
+      <span class="pill" id="pill-latency">—</span>
+    </div>
+    <div class="userbox">
+      <label for="userSelect">当前用户</label>
+      <select id="userSelect">
+        <option value="1">用户 1（张小明）</option>
+        <option value="2">用户 2（李小红）</option>
+      </select>
+      <button class="ghost" id="btnDocs" title="打开 Swagger 接口文档">接口文档</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <!-- ============ 左：商品区 ============ -->
+    <section class="panel goods">
+      <div class="panel-head">
+        <h2>商品列表</h2>
+        <span class="muted" id="goodsTotal">—</span>
+      </div>
+
+      <div class="filters">
+        <input type="search" id="keyword" placeholder="搜索标题或卖点，如：降噪 / 机械键盘" />
+        <input type="number" id="minPrice" placeholder="最低价" min="0" step="1" />
+        <input type="number" id="maxPrice" placeholder="最高价" min="0" step="1" />
+        <select id="pageSize">
+          <option value="12">12 条/页</option>
+          <option value="24" selected>24 条/页</option>
+          <option value="48">48 条/页</option>
+        </select>
+        <button class="primary" id="btnSearch">搜索</button>
+        <button class="ghost" id="btnReset">重置</button>
+      </div>
+
+      <div class="chips" id="categoryChips"></div>
+
+      <div class="grid" id="goodsGrid">
+        <p class="muted">加载中…</p>
+      </div>
+
+      <div class="pager">
+        <button class="ghost" id="btnPrev">上一页</button>
+        <span id="pageInfo" class="muted">第 1 页</span>
+        <button class="ghost" id="btnNext">下一页</button>
+      </div>
+    </section>
+
+    <!-- ============ 右：购物车 / 订单 / Agent ============ -->
+    <aside class="panel side">
+      <div class="tabs" id="tabs">
+        <button class="tab active" data-tab="cart">购物车<span class="badge" id="cartBadge">0</span></button>
+        <button class="tab" data-tab="orders">我的订单</button>
+        <button class="tab" data-tab="agent">智能导购</button>
+      </div>
+
+      <!-- 购物车 -->
+      <div class="tabbody active" id="tab-cart">
+        <div class="cartlist" id="cartList"><p class="muted">加载中…</p></div>
+        <div class="cartfoot">
+          <span>合计：<strong id="cartTotal">￥0.00</strong></span>
+          <button class="ghost" id="btnRefreshCart">刷新</button>
+        </div>
+        <p class="hint">购物车接口与下单接口是两条链路：下单请点商品卡片的「立即下单」。</p>
+      </div>
+
+      <!-- 订单 -->
+      <div class="tabbody" id="tab-orders">
+        <div class="orderlist" id="orderList"><p class="muted">加载中…</p></div>
+        <div class="cartfoot">
+          <button class="ghost" id="btnRefreshOrders">刷新订单</button>
+        </div>
+      </div>
+
+      <!-- Agent -->
+      <div class="tabbody" id="tab-agent">
+        <div class="chatlog" id="chatLog">
+          <div class="msg bot">你好，我是智能导购。可以问我「推荐一款降噪耳机」「查我的订单」「把某某加入购物车」。</div>
+        </div>
+        <div class="chips small" id="quickAsk">
+          <button class="chip" data-q="推荐一款降噪耳机">推荐降噪耳机</button>
+          <button class="chip" data-q="查我的订单">查我的订单</button>
+          <button class="chip" data-q="有什么机械键盘">有什么键盘</button>
+        </div>
+        <div class="chatform">
+          <input type="text" id="chatInput" placeholder="说点什么…" maxlength="500" />
+          <button class="primary" id="btnSend">发送</button>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <div class="toast-wrap" id="toastWrap"></div>
+
+  <!-- 下单结果弹层 -->
+  <div class="modal" id="modal">
+    <div class="modal-card">
+      <h3 id="modalTitle">下单成功</h3>
+      <div class="modal-body" id="modalBody"></div>
+      <div class="modal-foot">
+        <button class="primary" id="modalPay">立即支付</button>
+        <button class="ghost" id="modalClose">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="./app.js"></script>
+</body>
+</html>

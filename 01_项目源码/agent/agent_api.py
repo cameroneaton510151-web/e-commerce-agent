@@ -1,0 +1,42 @@
+# -*- coding: utf-8 -*-
+"""
+导购 Agent 的接口
+------------------
+POST /api/agent/chat   和导购助手对话
+GET  /api/agent/health 检查 Agent 状态
+"""
+
+from fastapi import APIRouter, HTTPException
+
+from config import AGENT_MAX_TOOL_CALLS, AGENT_MAX_STEPS, has_api_key
+from schemas import ChatRequest, ChatResponse
+from agent.workflow import run_chat
+
+router = APIRouter(prefix="/api/agent", tags=["agent"])
+
+
+@router.post("/chat", response_model=ChatResponse, summary="agent_chat")
+def chat(request: ChatRequest):
+    if not request.message.strip():
+        raise HTTPException(status_code=400, detail="消息不能为空")
+
+    try:
+        result = run_chat(request.user_id, request.message)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"导购助手执行出错：{str(e)[:200]}")
+
+    return ChatResponse(**result)
+
+
+@router.get("/health", summary="agent_health")
+def check_status():
+    return {
+        "code": 0,
+        "message": "ok",
+        "data": {
+            "run_mode": "online" if has_api_key else "offline_demo",
+            "max_reasoning_steps": AGENT_MAX_STEPS,
+            "max_tool_calls": AGENT_MAX_TOOL_CALLS,
+            "available_tools": ["搜索商品", "查商品详情", "查我的订单", "加入购物车"],
+        },
+    }
