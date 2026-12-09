@@ -17,6 +17,20 @@ from pathlib import Path
 # 项目根目录（01_项目源码 的上一层）
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
+# ==================== 本地 .env 加载 ====================
+# 需要改配置时不用动代码：把项目根目录的 .env.example 复制成 .env，改里面的值即可。
+# 找不到 .env 或没装 python-dotenv 时静默跳过，全部走下面的默认值，
+# 保证「刚 clone 下来什么都不配」也能直接跑起来。
+_ENV_FILE = PROJECT_ROOT / ".env"
+try:
+    from dotenv import load_dotenv
+
+    # override=False：已经存在的系统环境变量优先，方便临时用命令行覆盖
+    load_dotenv(_ENV_FILE, override=False)
+    DOTENV_LOADED = _ENV_FILE.is_file()
+except ImportError:
+    DOTENV_LOADED = False
+
 # ==================== 数据库 ====================
 # 绿色版 MySQL 我们统一用 3307 端口，避免和你系统上可能已有的 3306 冲突
 MYSQL_URL = os.getenv(
@@ -72,3 +86,29 @@ TOOL_RESULT_MAX_LEN = 2000
 ORDER_TIMEOUT_MINUTES = 30
 # 分页默认条数
 DEFAULT_PAGE_SIZE = 20
+
+
+# ==================== 最简鉴权（防越权） ====================
+# 关闭（默认）：行为与改造前完全一致，user_id 由请求自行声明，便于本地演示与自动化测试；
+# 开启：所有带身份的接口必须携带 X-User-Id / X-Timestamp / X-Sign 三个请求头，
+#       签名 = HMAC-SHA256(AUTH_SECRET, f"{user_id}:{timestamp}")，
+#       且请求体或查询参数里的 user_id 必须与签名身份一致，否则 403 拒绝。
+# 对外演示或生产环境请把 AUTH_ENABLED 置为 true，并配置足够随机的 AUTH_SECRET。
+AUTH_ENABLED = os.getenv("AUTH_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on")
+# 签名密钥：开启鉴权后必须配置，代码内不设默认值，
+# 避免「以为开了鉴权、实际用的是源码里公开的密钥」这种假安全。
+AUTH_SECRET = os.getenv("AUTH_SECRET", "").strip()
+# 签名有效期（秒），双向容忍客户端与服务端的时钟偏差
+AUTH_TIME_WINDOW = int(os.getenv("AUTH_TIME_WINDOW", "300") or 300)
+
+
+# ==================== 日志 ====================
+# 日志落盘目录：默认 项目根/logs（已被 .gitignore 忽略，只保留 .gitkeep）
+LOG_DIR = os.getenv("LOG_DIR", "").strip() or str(PROJECT_ROOT / "logs")
+# 日志级别：DEBUG / INFO / WARNING / ERROR
+LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").strip().upper()
+# 是否写文件；关掉后只输出到控制台（交给容器/外部采集时用）
+LOG_TO_FILE = os.getenv("LOG_TO_FILE", "true").strip().lower() in ("1", "true", "yes", "on")
+# 单文件上限与保留份数，默认 10MB × 5 份，防止日志把磁盘写满
+LOG_MAX_BYTES = int(os.getenv("LOG_MAX_BYTES", str(10 * 1024 * 1024)) or 10 * 1024 * 1024)
+LOG_BACKUP_COUNT = int(os.getenv("LOG_BACKUP_COUNT", "5") or 5)

@@ -6,8 +6,11 @@ POST /api/agent/chat   和导购助手对话
 GET  /api/agent/health 检查 Agent 状态
 """
 
-from fastapi import APIRouter, HTTPException
+from typing import Optional
 
+from fastapi import APIRouter, Depends, HTTPException
+
+from auth import get_current_user_id, resolve_user_id
 from config import AGENT_MAX_TOOL_CALLS, AGENT_MAX_STEPS, has_api_key
 from schemas import ChatRequest, ChatResponse
 from agent.workflow import run_chat
@@ -16,7 +19,13 @@ router = APIRouter(prefix="/api/agent", tags=["agent"])
 
 
 @router.post("/chat", response_model=ChatResponse, summary="agent_chat")
-def chat(request: ChatRequest):
+def chat(
+    request: ChatRequest,
+    signed_user_id: Optional[int] = Depends(get_current_user_id),
+):
+    # 鉴权开启时以签名身份为准，避免 Agent 代人查别人的购物车与订单
+    request.user_id = resolve_user_id(request.user_id, signed_user_id)
+
     if not request.message.strip():
         raise HTTPException(status_code=400, detail="消息不能为空")
 

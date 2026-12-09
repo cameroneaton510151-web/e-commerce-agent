@@ -40,7 +40,9 @@ ENV/
 03_数据/*.sqlite3
 
 # ---------- 日志 ----------
-logs/
+# 写成 logs/* 而不是 logs/：目录本身不被忽略，才能用 ! 放行 .gitkeep 保住目录结构
+logs/*
+!logs/.gitkeep
 *.log
 !00_运行环境/logs/.gitkeep
 
@@ -48,6 +50,8 @@ logs/
 .env
 .env.local
 .env.*.local
+# 模板文件必须入库（团队靠它知道要配哪些变量），显式放行
+!.env.example
 *.pem
 *.key
 

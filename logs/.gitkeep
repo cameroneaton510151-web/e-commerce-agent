@@ -1,0 +1,1 @@
+# 保留空目录：日志运行时写入 logs/app.log，已被 .gitignore 忽略

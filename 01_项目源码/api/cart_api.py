@@ -8,21 +8,32 @@ DELETE /api/cart/{product_id} 移除
 """
 
 from decimal import Decimal
+from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from auth import get_current_user_id, resolve_user_id
 from db import get_db
+from logging_setup import get_logger
 from models import Product, CartItem
 from schemas import AddToCartRequest, CartItemResponse, CartResponse
 
 router = APIRouter(prefix="/api/cart", tags=["cart"])
+logger = get_logger(__name__)
 
 
 @router.post("/add", summary="add_to_cart")
-def add_to_cart(request: AddToCartRequest, db: Session = Depends(get_db)):
+def add_to_cart(
+    request: AddToCartRequest,
+    db: Session = Depends(get_db),
+    signed_user_id: Optional[int] = Depends(get_current_user_id),
+):
+    # 鉴权开启时以签名身份为准，请求体里的 user_id 不得声明成别人
+    request.user_id = resolve_user_id(request.user_id, signed_user_id)
+
     product_record = db.query(Product).filter(Product.id == request.product_id, Product.is_on_sale == 1).first()
     if not product_record:
         raise HTTPException(status_code=404, detail="商品不存在或已下架")
@@ -63,6 +74,9 @@ def add_to_cart(request: AddToCartRequest, db: Session = Depends(get_db)):
     except IntegrityError:
         # 并发下同一 (user_id, product_id) 被别的请求抢先插入，主键冲突。
         # 这里退化为原子累加，行为等价于「后来的请求把数量加上去」，而不是给用户抛 500。
+        # 这条分支平时不触发，一旦在日志里频繁出现，说明前端在并发连点，需要回头看。
+        logger.warning("购物车插入冲突，退化为原子累加：user_id=%s product_id=%s quantity=%s",
+                       request.user_id, request.product_id, request.quantity)
         db.rollback()
         affected = db.execute(
             update(CartItem)
@@ -82,7 +96,13 @@ def add_to_cart(request: AddToCartRequest, db: Session = Depends(get_db)):
 
 
 @router.get("", response_model=CartResponse, summary="view_cart")
-def view_cart(user_id: int, db: Session = Depends(get_db)):
+def view_cart(
+    user_id: int,
+    db: Session = Depends(get_db),
+    signed_user_id: Optional[int] = Depends(get_current_user_id),
+):
+    user_id = resolve_user_id(user_id, signed_user_id)
+
     row = (
         db.query(CartItem, Product)
         .join(Product, CartItem.product_id == Product.id)
@@ -110,7 +130,14 @@ def view_cart(user_id: int, db: Session = Depends(get_db)):
 
 
 @router.delete("/{product_id}", summary="remove_from_cart")
-def remove_cart_item(product_id: int, user_id: int, db: Session = Depends(get_db)):
+def remove_cart_item(
+    product_id: int,
+    user_id: int,
+    db: Session = Depends(get_db),
+    signed_user_id: Optional[int] = Depends(get_current_user_id),
+):
+    user_id = resolve_user_id(user_id, signed_user_id)
+
     existing = (
         db.query(CartItem)
         .filter(CartItem.user_id == user_id, CartItem.product_id == product_id)

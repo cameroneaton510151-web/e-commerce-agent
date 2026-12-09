@@ -26,6 +26,7 @@ import time
 import uuid
 from datetime import datetime, timedelta
 from decimal import Decimal
+from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import update
@@ -35,11 +36,14 @@ from sqlalchemy.orm import Session
 import cache_utils
 from config import ORDER_TIMEOUT_MINUTES
 from constants import CancelReason, IdempotencyStatus, OrderStatus, StockChangeReason
+from auth import ensure_order_owner, get_current_user_id, resolve_user_id
 from db import get_db
+from logging_setup import get_logger
 from models import IdempotencyKey, StockLog, Order, OrderItem, Product
 from schemas import CreateOrderRequest, CreateOrderResponse, OrderQueryResponse
 
 router = APIRouter(prefix="/api/orders", tags=["order"])
+logger = get_logger(__name__)
 
 
 def gen_order_no() -> str:
@@ -48,7 +52,14 @@ def gen_order_no() -> str:
 
 
 @router.post("", response_model=CreateOrderResponse, summary="create_order")
-def create_order(request: CreateOrderRequest, db: Session = Depends(get_db)):
+def create_order(
+    request: CreateOrderRequest,
+    db: Session = Depends(get_db),
+    signed_user_id: Optional[int] = Depends(get_current_user_id),
+):
+    # 鉴权开启时以签名身份为准，请求体里的 user_id 不得声明成别人
+    request.user_id = resolve_user_id(request.user_id, signed_user_id)
+
     # ---------- 第 1 步：查幂等键，命中就直接返回历史订单 ----------
     history = (
         db.query(IdempotencyKey)
@@ -58,6 +69,8 @@ def create_order(request: CreateOrderRequest, db: Session = Depends(get_db)):
     if history and history.status == IdempotencyStatus.DONE and history.order_no:
         old_order = db.query(Order).filter(Order.order_no == history.order_no).first()
         if old_order:
+            logger.info("幂等命中，直接返回历史订单：user_id=%s request_id=%s order_no=%s",
+                        request.user_id, request.request_id, old_order.order_no)
             return CreateOrderResponse(
                 order_no=old_order.order_no,
                 total_amount=old_order.total_amount,
@@ -95,6 +108,8 @@ def create_order(request: CreateOrderRequest, db: Session = Depends(get_db)):
     lock_name = f"lock:order:{request.user_id}:{request.product_id}"
     lock_acquired = cache_utils.try_lock(lock_name, ttl_seconds=10, wait_seconds=3)
     if not lock_acquired:
+        logger.warning("下单分布式锁未获取，判定为连点：user_id=%s product_id=%s request_id=%s",
+                       request.user_id, request.product_id, request.request_id)
         return existing_order_response(db, request, wait_seconds=2.0)
 
     try:
@@ -115,6 +130,8 @@ def create_order(request: CreateOrderRequest, db: Session = Depends(get_db)):
                 IdempotencyKey.request_id == request.request_id,
             ).delete()
             db.commit()
+            logger.warning("原子扣库存失败：user_id=%s product_id=%s quantity=%s",
+                           request.user_id, request.product_id, request.quantity)
             item = db.query(Product).filter(Product.id == request.product_id).first()
             if not item:
                 raise HTTPException(status_code=404, detail="商品不存在")
@@ -173,6 +190,9 @@ def create_order(request: CreateOrderRequest, db: Session = Depends(get_db)):
 
         db.commit()
 
+        logger.info("下单成功 order_no=%s user_id=%s product_id=%s quantity=%s total=%s",
+                    order_no, request.user_id, item.id, request.quantity, total_amount)
+
         # 商品缓存失效，避免前端看到旧库存
         cache_utils.delete(f"product:{item.id}")
 
@@ -220,10 +240,16 @@ def existing_order_response(db: Session, request: CreateOrderRequest, wait_secon
 
 
 @router.post("/{order_no}/pay", summary="pay_order")
-def pay_order(order_no: str, db: Session = Depends(get_db)):
+def pay_order(
+    order_no: str,
+    db: Session = Depends(get_db),
+    signed_user_id: Optional[int] = Depends(get_current_user_id),
+):
     order_record = db.query(Order).filter(Order.order_no == order_no).first()
     if not order_record:
         raise HTTPException(status_code=404, detail="订单不存在")
+    # 订单号在 url 里，任何人拿到别人的订单号都能支付，必须校验归属
+    ensure_order_owner(order_record.user_id, signed_user_id)
     if order_record.status == OrderStatus.PAID:
         return {"code": 0, "message": "订单已支付，无需重复支付", "data": {"order_no": order_no}}
     if order_record.status != OrderStatus.PENDING:
@@ -234,14 +260,22 @@ def pay_order(order_no: str, db: Session = Depends(get_db)):
     order_record.status = OrderStatus.PAID
     order_record.paid_at = datetime.now()
     db.commit()
+    logger.info("支付成功 order_no=%s user_id=%s amount=%s",
+                order_no, order_record.user_id, order_record.total_amount)
     return {"code": 0, "message": "支付成功", "data": {"order_no": order_no}}
 
 
 @router.post("/{order_no}/cancel", summary="cancel_order")
-def cancel_order(order_no: str, db: Session = Depends(get_db)):
+def cancel_order(
+    order_no: str,
+    db: Session = Depends(get_db),
+    signed_user_id: Optional[int] = Depends(get_current_user_id),
+):
     order_record = db.query(Order).filter(Order.order_no == order_no).first()
     if not order_record:
         raise HTTPException(status_code=404, detail="订单不存在")
+    # 取消会影响库存与资金，归属校验必不可少
+    ensure_order_owner(order_record.user_id, signed_user_id)
     if order_record.status != OrderStatus.PENDING:
         raise HTTPException(status_code=400, detail=f"当前状态 {order_record.status} 不能取消")
 
@@ -278,7 +312,10 @@ def list_orders(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     db: Session = Depends(get_db),
+    signed_user_id: Optional[int] = Depends(get_current_user_id),
 ):
+    user_id = resolve_user_id(user_id, signed_user_id)
+
     orders = (
         db.query(Order)
         .filter(Order.user_id == user_id)
@@ -306,10 +343,16 @@ def list_orders(
 
 
 @router.get("/{order_no}", response_model=OrderQueryResponse, summary="get_order")
-def get_order_detail(order_no: str, db: Session = Depends(get_db)):
+def get_order_detail(
+    order_no: str,
+    db: Session = Depends(get_db),
+    signed_user_id: Optional[int] = Depends(get_current_user_id),
+):
     order_record = db.query(Order).filter(Order.order_no == order_no).first()
     if not order_record:
         raise HTTPException(status_code=404, detail="订单不存在")
+    # 订单详情含收货信息与金额，不允许跨用户查看
+    ensure_order_owner(order_record.user_id, signed_user_id)
 
     first_item = db.query(OrderItem).filter(OrderItem.order_id == order_record.id).first()
     return OrderQueryResponse(
