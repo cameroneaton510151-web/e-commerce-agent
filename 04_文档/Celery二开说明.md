@@ -28,7 +28,7 @@ AIGC:
 
 因此选定两个改点：**调度器**（`celery/beat.py` 的 `Scheduler` 子类定制）与
 **Task 基类**（`celery/app/task.py` 的 `Task` 子类定制）。原则是「改得少、改得深」：
-两个新增模块共 568 行，改的是 Celery 的核心扩展点，不是堆功能。
+两个新增模块共 613 行（`redis_beat.py` 373 + `traced_task.py` 240），改的是 Celery 的核心扩展点，不是堆功能。
 
 ## 二、基线与安装方式
 
@@ -51,7 +51,7 @@ editable 安装是本方案的前提：只有源码在可编辑路径下，改�
 
 ## 三、定制点一：Redis-backed Beat Scheduler
 
-文件：`celery/contrib/redis_beat.py`（374 行）
+文件：`celery/contrib/redis_beat.py`（373 行）
 
 ### 3.1 解决的问题
 
@@ -118,7 +118,7 @@ Redis key 约定（`<ns>` 由 `redis_beat_namespace` 配置，默认 `celerybeat
 
 ## 四、定制点二：TracedTask 任务基类
 
-文件：`celery/contrib/traced_task.py`（195 行）
+文件：`celery/contrib/traced_task.py`（240 行）
 
 ### 4.1 解决的问题
 
@@ -133,7 +133,10 @@ Redis key 约定（`<ns>` 由 `redis_beat_namespace` 配置，默认 `celerybeat
 2. **耗时打点**：`time.monotonic()` 包裹 `run()`，只计执行期，不含排队；
 3. **失败告警钩子**：`on_trace_failure()` 与 Celery 自带 `on_failure`（写结果后端）解耦，业务侧可接 webhook；
 4. **幂等去重**：类属性 `idempotent=True` 时，按 `idempotency_key()` 在 Redis 上 `SET NX EX`，
-   重复投递直接丢弃并记 `duplicate` 日志；失败时释放键以允许重试；
+   重复投递直接丢弃并记 `duplicate` 日志；键的生命周期为「成功才保留」——
+   命中 `Retry` 与「抛异常」两条路径会先 `_release_idempotency()` 释放键再落日志，
+   保证「第一次失败、重试后第二次」能真正执行；`Ignore`（业务主动放弃）不释放键，
+   视为已处理（见 4.4）；
 5. **降级安全**：Redis 不可用时幂等检查降级为「不去重」并告警，绝不阻断业务。
 
 可配置类属性：`idempotent`（默认 False）、`idempotency_ttl`（3600）、
@@ -149,6 +152,47 @@ Redis key 约定（`<ns>` 由 `redis_beat_namespace` 配置，默认 `celerybeat
 ```
 
 耗时 16.0ms 与 worker 自身记录的执行时间一致，说明打点口径正确。
+
+### 4.4 两处入口级缺陷修复（P1）
+
+`04_文档` 上一版只写了「按 `idempotency_key()` 做 `SET NX EX`」，掩盖了两个真实缺陷。
+这两个缺陷都在 `__call__` 入口，崩在打点之前，线上连一条 `task.start` 都不会留，属最难查的一类。
+
+**缺陷 1：`idempotency_key()` 签名不兼容，带 kwargs 就 TypeError**
+
+业务自定义的 `idempotency_key` 只声明自己关心的参数（示例里是 `def idempotency_key(self, order_id)`），
+而 `__call__` 手里是 `run()` 的完整入参 `args / kwargs`。旧实现直接 `self.idempotency_key(*args, **kwargs)`
+原样转发，任务只要以关键字方式投递（`apply_async(kwargs={...})`）就抛
+`TypeError: idempotency_key() got an unexpected keyword argument`，幂等分支直接崩。
+
+修复：新增 `_resolve_idempotency_key(self, args, kwargs)`，按「先 bind、再退化、最后兜底」三级适配：
+
+| 步骤 | 做法 | 命中场景 |
+| --- | --- | --- |
+| 1 | `inspect.signature(self.idempotency_key)` 取签名 | 正常 Python 方法 |
+| 2 | `signature.bind(*args, **kwargs)` 绑定成功 → 完整转发 | 位置参数 + 关键字参数都能对上 |
+| 3 | 绑定失败 → 退化为 `signature.bind(*args)`，只传位置参数 | 业务方法只部分接收参数、kwargs 对不上形参名 |
+| 4 | 连 `signature()` 都抛 `TypeError/ValueError` → 原样 `(*args, **kwargs)` 转发 | 内置对象、C 扩展、动态属性 |
+
+**缺陷 2：`trace_args=True` 不生效，`args_preview` 恒为空**
+
+旧实现 `_trace()` 内部从 `self.request.args / kwargs` 取参数，但 `start` 事件打在 `push_request()` 之前、
+`success` 事件打在 `pop_request()` 之后，两处都取不到本次入参，参数预览永远为空字符串占位。
+
+修复：`_trace()` 增加 `args / kwargs` 形参与 `_preview()` 渲染 `args_preview`，
+由 `__call__` 在四条打点（`start` / `retry` / `failure` / `success` / `duplicate`）处显式透传；
+只有外部手动打点（调用方没给）才退回 `self.request` 兜底。
+
+**回归证据**（`02_测试与压测\test_celery_traced_task.py`）：
+
+| 用例 | 断言 |
+| --- | --- |
+| `test_retry_releases_key` | 抛 `Retry` 后去重键已被 `DELETE`，重排执行可重新获取 |
+| `test_retry_then_success_on_second_attempt` | 第一次 `Retry`、第二次真正跑成功，业务体执行 1 次且日志为 `retry → success` |
+| `test_args_preview_filled_when_enabled` | `trace_args=True` 时订单号出现在 `args_preview` 中 |
+| `test_idempotency_key_signature_tolerates_kwargs` | 带关键字参数不再 `TypeError`，日志为 `start → success` 而缺失 start 的情况消失 |
+
+全量回归：`02_测试与压测` 共 **62 passed**，无失败。
 
 ## 五、Redis 5.x 兼容补丁（升到 5.7 后新增）
 
@@ -216,6 +260,14 @@ SWEEP_BINDINGS    → Redis 5.0 可用（清理条数=0）
 | UI 冒烟 `ui_smoke.py` | **PASS=34 FAIL=0** |
 | 压测 `压测.py`（MySQL + Redis） | 6 个场景 **errors 全 0**，`oversold=false`，`idempotent_ok=true` |
 
+**P1 缺陷修复后复跑（2026-12-10，`02_测试与压测` 全量）：**
+
+| 项 | 结果 |
+| --- | --- |
+| 全量回归（含 `test_celery_traced_task.py` 6 个用例类） | **62 passed** |
+| 真实环境加载校验 | `beat_scheduler=celery.contrib.redis_beat:RedisScheduler`；`tasks.scan_timeout_orders` 基类为 `TracedTask`；`idempotent=False`、`trace_args=False` 默认值未被污染 |
+| 修复项 | Retry 分支释放幂等键、`trace_args=True` 参数预览生效、`idempotency_key` 签名冲突 |
+
 压测关键指标（v5.7.0 复跑）：
 
 | 场景 | QPS | p99 | 关键校验 |
@@ -276,8 +328,9 @@ SWEEP_BINDINGS    → Redis 5.0 可用（清理条数=0）
 
 1. `crontab` 编解码只覆盖 5 个位置字段 + `_orig_kwargs`，自定义 `solar` / `sunrise` 类调度不支持持久化；
 2. `version` 依赖 Redis 单实例的 `INCR` 原子性，集群分片场景需改造 key 路由；
-3. `TracedTask` 的幂等基于 Redis `SET NX EX`，属于「尽力去重」，
-   跨 broker 重投的极端时序下仍建议业务侧用数据库唯一键兜底；
+3. `TracedTask` 的幂等基于 Redis `SET NX EX`，属于「尽力去重」，键在任务成功后才保留：
+   `Retry` 与抛异常会主动释放键（否则重排的那次执行会被判成 duplicate 空转），
+   `Ignore` 分支保留键、视为业务已处理；跨 broker 重投的极端时序下仍建议业务侧用数据库唯一键兜底；
 4. Celery 5.7.0 在 Windows 上同样不支持 prefork，worker 必须 `--pool=solo`，
    该限制与本次定制无关，属官方平台限制。
 *（内容由AI生成，仅供参考）*
