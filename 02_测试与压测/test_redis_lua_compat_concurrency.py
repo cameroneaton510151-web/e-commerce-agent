@@ -21,6 +21,7 @@ skip，不影响其余回归用例。
 from __future__ import absolute_import, unicode_literals
 
 import base64
+import logging
 import os
 import threading
 import time
@@ -555,3 +556,97 @@ class TestRestoreVisibleConcurrency:
         assert raw.llen(queue_key) == 60
         assert raw.hlen(unacked_key) == 40
         assert raw.zcard(index_key) == 40
+
+
+# ---------------------------------------------------------------------------
+# F. RESP2 显式声明（补丁 3：消掉 redis-py 8.x 的 HELLO 回落 WARNING）
+# ---------------------------------------------------------------------------
+# 这一组**不要求** Redis 是 5.x：RESP2 显式声明在 6.x/7.x 上同样是对的写法，
+# 所以用自己的可达性夹具，避免跟着 redis_url 一起被版本检查 skip 掉。
+@pytest.fixture()
+def any_redis_url():
+    url = os.environ.get('COMPAT_TEST_REDIS_URL', TEST_REDIS_URL)
+    probe = redis.Redis.from_url(url, protocol=2)
+    try:
+        probe.ping()
+    except Exception as exc:  # pragma: no cover - 环境缺失路径
+        pytest.skip('Redis 不可用(%s): %s' % (url, exc))
+    finally:
+        probe.close()
+    return url
+
+
+class TestResp2Protocol:
+
+    def test_kombu_connparams_declare_resp2(self, any_redis_url):
+        """broker 侧：kombu 的硬编码参数表必须被补上 protocol=2。
+
+        注意 kombu 的 ``from_transport_options`` 白名单里没有 ``protocol``，
+        所以 ``transport_options={'protocol': 2}`` 是无效写法 —— 这条用例
+        守的就是「别退回到那个看起来对、实际不生效」的改法。
+        """
+        conn = _new_connection(any_redis_url)
+        try:
+            channel = conn.default_channel
+            kwargs = channel.pool.connection_kwargs
+            assert kwargs.get('protocol') == 2
+            # 顺带确认 transport_options 确实透不进来（补丁存在的理由）
+            assert 'protocol' not in kombu_redis.Channel.from_transport_options
+        finally:
+            conn.release()
+
+    def test_celery_backend_connparams_declare_resp2(self, any_redis_url):
+        """结果后端侧：RedisBackend 的 connparams 也必须被补上 protocol=2。"""
+        from celery import Celery
+        from celery.backends.redis import RedisBackend
+
+        app = Celery('resp2-probe', broker=any_redis_url,
+                     backend=any_redis_url)
+        backend = RedisBackend(app=app, url=any_redis_url)
+        assert backend.connparams.get('protocol') == 2
+        assert isinstance(backend.connparams['protocol'], int)
+        # 真的连一次，确认 pool 也拿到了这个参数
+        backend.client.ping()
+        assert backend.client.connection_pool.connection_kwargs.get('protocol') == 2
+
+    def test_no_hello_warning_on_broker_and_backend(self, any_redis_url, caplog):
+        """真连 broker + backend，redis.connection 不得再刷 HELLO 回落警告。
+
+        redis-py 8.x 的 ``protocol=None`` 语义是「先试 RESP3，失败回落并
+        WARNING」。Redis 5.0 没有 HELLO 命令，每条连接都会刷一条 —— 显式
+        声明 RESP2 后应当彻底安静。
+        """
+        from celery import Celery
+        from celery.backends.redis import RedisBackend
+
+        caplog.set_level(logging.WARNING, logger='redis.connection')
+        caplog.clear()
+
+        conn = _new_connection(any_redis_url)
+        try:
+            conn.default_channel._create_client().ping()
+        finally:
+            conn.release()
+
+        app = Celery('resp2-probe-log', broker=any_redis_url,
+                     backend=any_redis_url)
+        RedisBackend(app=app, url=any_redis_url).client.ping()
+
+        hello_noise = [r.getMessage() for r in caplog.records
+                       if 'HELLO' in r.getMessage()]
+        assert hello_noise == []
+
+    def test_protocol_patch_is_idempotent(self):
+        """重复 import / 重复 apply 不应二次包装（否则 __init__ 会层层套娃）。"""
+        assert compat._patch_resp2_protocol() is False
+        assert kombu_redis.Channel._redis5_compat_protocol is True
+
+    def test_resp2_param_is_accepted_by_redis5(self, any_redis_url):
+        """反证：protocol=2 在这台 Redis 上能正常建连并读写（不是静默失败）。"""
+        client = redis.Redis.from_url(any_redis_url, protocol=2)
+        try:
+            client.set('compat:resp2:probe', b'1')
+            assert client.get('compat:resp2:probe') == b'1'
+            client.delete('compat:resp2:probe')
+        finally:
+            client.close()
