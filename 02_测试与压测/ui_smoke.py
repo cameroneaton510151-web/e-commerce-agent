@@ -37,6 +37,11 @@ SEED = os.path.join(DATA_DIR, "seed_products.py")
 TMP_DB = os.path.join(DATA_DIR, "_ui_临时.db")
 LOG = os.path.join(THIS_DIR, "_ui_server.log")
 
+# 鉴权签名辅助：与业务代码共用 auth.py 的同一份实现，避免算法漂移
+sys.path.insert(0, SRC)
+sys.path.insert(0, os.path.join(SRC, "scripts"))
+import sign_helper  # noqa: E402  (路径设置后再导入)
+
 # ---------- 后端选择（默认 sqlite；设 TEST_BACKEND=mysql 验证 MySQL + Redis 生产链路） ----------
 BACKEND = os.getenv("TEST_BACKEND", "sqlite").strip().lower()
 MYSQL_TEST_DB = os.getenv("TEST_MYSQL_DB", "dianshang_ui").strip()
@@ -144,6 +149,19 @@ else:
     clean_tmp_db()
     env["SQLITE_PATH"] = TMP_DB
     print("准备临时库...")
+
+# 可选：TEST_AUTH=1 时以「鉴权已开启」姿态跑，验证开启后页面链路的每个接口仍然通
+if os.getenv("TEST_AUTH", "0").strip().lower() in ("1", "true", "yes"):
+    auth_secret = os.getenv("TEST_AUTH_SECRET", "").strip() or ("ui-" + uuid.uuid4().hex)
+    sign_helper.override_secret(auth_secret)
+    env["AUTH_ENABLED"] = "true"
+    env["AUTH_SECRET"] = auth_secret
+    env["AUTH_TIME_WINDOW"] = env.get("AUTH_TIME_WINDOW", "600")
+    print("鉴权模式：开启（TEST_AUTH=1）")
+else:
+    # 显式关闭：.env 默认 AUTH_ENABLED=true。不覆盖会导致页面链路全部 401。
+    env["AUTH_ENABLED"] = "false"
+
 r = subprocess.run([PY, SEED], cwd=SRC, env=env, capture_output=True, text=True,
                    encoding="utf-8", errors="replace")
 if r.returncode != 0:
@@ -174,6 +192,18 @@ try:
     print(f"服务已启动：{BASE}\n")
 
     c = httpx.Client(base_url=BASE, timeout=30)
+    # 请求时按它声明的 user_id 现签三头（服务端开了防重放，一个签名只能用一次）
+    sign_helper.install_declared_identity(c)
+
+    print("[0] 鉴权链路自检")
+    auth_state = sign_helper.server_auth_state(c)
+    if auth_state:
+        bare_status = sign_helper.probe_auth(c)
+        check("鉴权开启时裸请求被拦截", bare_status in (401, 403), f"裸请求状态码={bare_status}")
+    elif auth_state is None:
+        print("  [SKIP] 服务端无 /api/auth/session，跳过鉴权自检")
+    else:
+        print("  [SKIP] 鉴权未开启；设 TEST_AUTH=1 可在开启鉴权的前提下复跑")
 
     print("[1] 静态资源可达性")
     home = c.get("/")
@@ -236,9 +266,12 @@ try:
     no2 = o2.json().get("order_no") if o2.status_code == 200 else None
     check("第二单创建成功", bool(no2), o2.text[:120])
     if no2:
-        cxl = c.post(f"/api/orders/{no2}/cancel")
+        # 这单属于 2 号用户：取消/查询都必须声明 user_id=2。
+        # 请求钩子是按「请求自己声明的身份」现签的，不声明就会被签成 1 号身份，
+        # 开启鉴权后会被服务端按越权拦下来（这是脚本的锅，不是接口的锅）。
+        cxl = c.post(f"/api/orders/{no2}/cancel", params={"user_id": 2})
         check("取消 200", cxl.status_code == 200, cxl.text[:120])
-        d2 = c.get(f"/api/orders/{no2}")
+        d2 = c.get(f"/api/orders/{no2}", params={"user_id": 2})
         check("取消后状态为 CANCELLED", str(d2.json().get("status")).upper() == "CANCELLED", d2.json().get("status"))
 
     ag = c.post("/api/agent/chat", json={"user_id": 1, "message": "推荐一款降噪耳机"})

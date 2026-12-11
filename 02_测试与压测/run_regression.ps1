@@ -123,8 +123,20 @@ Write-Host ''
 $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
 Push-Location $TestDir
 try {
-    & $Python @pytestArgs 2>&1 | Tee-Object -FilePath $LogPath
-    $exitCode = $LASTEXITCODE
+    # 注意：pytest 退出时 stderr 可能带它自己清理临时目录的噪声
+    # （Windows 下 atexit 删不掉旧的 pytest-current 符号链接，PermissionError
+    #   打到 stderr）。本脚本 $ErrorActionPreference='Stop'，会把子进程的
+    #   stderr 当成 NativeCommandError 直接终止，结果是「测试明明全过、
+    #   脚本却崩在 Tee-Object 上，退出码也不是 0」。这里只对本次调用放宽，
+    #   判定依据仍然只有 pytest 自己的退出码，跟断言标准无关。
+    $previousEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & $Python @pytestArgs 2>&1 | Tee-Object -FilePath $LogPath
+        $exitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previousEap
+    }
 } finally {
     Pop-Location
     $stopwatch.Stop()

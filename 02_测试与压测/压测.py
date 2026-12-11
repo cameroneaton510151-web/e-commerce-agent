@@ -39,6 +39,13 @@ except ImportError:
 THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(THIS_DIR)
 SRC = os.path.join(ROOT, "01_项目源码")
+
+# 鉴权签名辅助：与业务代码共用 auth.py 的同一份实现，避免算法漂移。
+# 压测请求全部经过真实签名链路——服务端每个请求都要算一次 HMAC，
+# 所以这里量到的 TPS 已包含验签开销，与「关鉴权跑出来的数」不能直接横比。
+sys.path.insert(0, SRC)
+sys.path.insert(0, os.path.join(SRC, "scripts"))
+import sign_helper  # noqa: E402  (路径设置后再导入)
 DATA_DIR = os.path.join(ROOT, "03_数据")
 PY = os.path.join(ROOT, "00_运行环境", "python虚拟环境", "Scripts", "python.exe")
 SEED = os.path.join(DATA_DIR, "seed_products.py")
@@ -253,6 +260,38 @@ def run_threads(fn, count):
 
 PORT = pick_free_port()
 BASE = f"http://127.0.0.1:{PORT}"
+
+# 可选：TEST_AUTH=1 以「鉴权已开启」姿态压测，量出验签带来的真实损耗
+if os.getenv("TEST_AUTH", "0").strip().lower() in ("1", "true", "yes"):
+    _auth_secret = os.getenv("TEST_AUTH_SECRET", "").strip() or ("bench-" + uuid.uuid4().hex)
+    sign_helper.override_secret(_auth_secret)
+    env_auth = {"AUTH_ENABLED": "true", "AUTH_SECRET": _auth_secret,
+                "AUTH_TIME_WINDOW": os.getenv("AUTH_TIME_WINDOW", "600")}
+    print("鉴权模式：开启（TEST_AUTH=1），压测数值含签名校验开销")
+else:
+    # 显式关闭：.env 里默认 AUTH_ENABLED=true（演示/生产开鉴权）。
+    # 不覆盖的话被测服务会开鉴权、而压测客户端不带签名 → 全量 401，
+    # 无鉴权基线会被静默压测成 0 QPS。
+    env_auth = {"AUTH_ENABLED": "false"}
+
+# 本次压测服务端是否真的开着鉴权：决定客户端要不要挂签名 hook。
+# 必须看 TEST_AUTH 标志，而不是 bool(env_auth)——后者在「显式关闭」时同样非空。
+AUTH_ON = os.getenv("TEST_AUTH", "0").strip().lower() in ("1", "true", "yes")
+
+
+def http_client(timeout=30):
+    """建一个 client；只有在 TEST_AUTH=1 的鉴权模式下才挂签名 hook。
+
+    每个线程自己建 client（连接池不跨线程共享），所以工厂函数比全局 client 更合适；
+    签名用 hook 现签，不能一次性写进 headers——服务端防重放，一个签名只认一次。
+
+    为什么 hook 要跟着 TEST_AUTH 走：hook 每发一个请求都要解析 params、算 HMAC，
+    鉴权关闭时挂上去纯属白烧 CPU，会把这个「无鉴权基线」压测得偏低、与历史数据不可比。
+    """
+    c = httpx.Client(base_url=BASE, timeout=timeout)
+    if AUTH_ON:
+        sign_helper.install_declared_identity(c)
+    return c
 env = dict(os.environ)
 env["PYTHONIOENCODING"] = "utf-8"
 env["DB_BACKEND"] = BACKEND
@@ -261,6 +300,7 @@ if BACKEND == "mysql":
     env.pop("SQLITE_PATH", None)
 else:
     env["SQLITE_PATH"] = TMP_DB
+env.update(env_auth)   # TEST_AUTH=1 时把鉴权参数透给被测服务
 
 # ---------- 建库 + 灌种子 + 把商品 2 库存压到 50（方便验证超卖） ----------
 clear_redis_cache()
@@ -309,7 +349,7 @@ try:
     lats, errs, rec = new_recorder()
 
     def read_task(i):
-        with httpx.Client(base_url=BASE, timeout=30) as c:
+        with http_client(30) as c:
             for _ in range(PER):
                 t0 = time.perf_counter()
                 try:
@@ -331,7 +371,7 @@ try:
     def grab_task(i):
         payload = {"user_id": 2, "product_id": 2, "quantity": 5,
                    "request_id": "perf-grab-" + uuid.uuid4().hex[:12]}
-        with httpx.Client(base_url=BASE, timeout=30) as c:
+        with http_client(30) as c:
             r = c.post("/api/orders", json=payload)
             with locks:
                 status_cnt[r.status_code] = status_cnt.get(r.status_code, 0) + 1
@@ -368,7 +408,7 @@ try:
     idem_nos, ilock, idem_fail = [], threading.Lock(), []
     def idem_task(i):
         payload = {"user_id": 1, "product_id": 3, "quantity": 1, "request_id": req_id}
-        with httpx.Client(base_url=BASE, timeout=30) as c:
+        with http_client(30) as c:
             r = c.post("/api/orders", json=payload)
             if r.status_code == 200:
                 with ilock:
@@ -403,7 +443,7 @@ try:
     lats_a, errs_a, rec_a = new_recorder()
 
     def agent_task(i):
-        with httpx.Client(base_url=BASE, timeout=60) as c:
+        with http_client(60) as c:
             for _ in range(5):
                 t0 = time.perf_counter()
                 try:
@@ -427,7 +467,7 @@ try:
     mlock = threading.Lock()
     def mixed_task(i):
         my_pid = 4 + (i % 8)          # 每个线程独占一个商品，避免多线程对同一 (user,product) 先加后删互相踩踏
-        with httpx.Client(base_url=BASE, timeout=30) as c:
+        with http_client(30) as c:
             k = 0
             while time.time() < stop_at:
                 k += 1
@@ -468,7 +508,7 @@ try:
     lats_c, errs_c, rec_c = new_recorder()
 
     def cache_task(i):
-        with httpx.Client(base_url=BASE, timeout=30) as c:
+        with http_client(30) as c:
             for k in range(25):
                 pid = hot_ids[(i + k) % len(hot_ids)]
                 t0 = time.perf_counter()

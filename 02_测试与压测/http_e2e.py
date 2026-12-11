@@ -45,6 +45,11 @@ SEED = os.path.join(DATA_DIR, "seed_products.py")
 TMP_DB = os.path.join(DATA_DIR, "_e2e_临时.db")
 SERVER_LOG = os.path.join(THIS_DIR, "_e2e_server.log")
 
+# 鉴权签名辅助：与业务代码共用同一份实现（auth.py），避免算法在两边各写一遍后漂移
+sys.path.insert(0, SRC)
+sys.path.insert(0, os.path.join(SRC, "scripts"))
+import sign_helper  # noqa: E402  (路径设置后再导入)
+
 # ---------- 后端选择（默认 sqlite，设 TEST_BACKEND=mysql 则跑真实 MySQL） ----------
 # sqlite：用 03_数据\_e2e_临时.db，跑完删除，零依赖，任何人拿到项目都能一键复跑
 # mysql ：用独立库 dianshang_e2e（端口 3307），跑完 DROP，正式库 dianshang 不受影响
@@ -183,6 +188,24 @@ if BACKEND == "mysql":
 else:
     env["SQLITE_PATH"] = TMP_DB                 # 关键：把测试数据写到独立临时库
 
+# 可选：TEST_AUTH=1 让这一轮以「鉴权已开启」的姿态跑，用来验证鉴权不会打断业务闭环
+# （默认不开：什么都不设时，跑的就是最贴近用户本机默认配置的那条路径）
+TEST_AUTH = os.getenv("TEST_AUTH", "0").strip().lower() in ("1", "true", "yes")
+if TEST_AUTH:
+    # 临时密钥：写死常量会让「换个密钥就整体失效」这类问题永远测不出来
+    auth_secret = os.getenv("TEST_AUTH_SECRET", "").strip() or ("e2e-" + uuid.uuid4().hex)
+    sign_helper.override_secret(auth_secret)   # 脚本进程用同一把密钥签名
+    env["AUTH_ENABLED"] = "true"
+    env["AUTH_SECRET"] = auth_secret
+    env["AUTH_TIME_WINDOW"] = env.get("AUTH_TIME_WINDOW", "600")
+    env["AUTH_REPLAY_PROTECTION"] = env.get("AUTH_REPLAY_PROTECTION", "true")
+    print("鉴权模式: 开启（TEST_AUTH=1）")
+else:
+    # 显式关闭：.env 默认 AUTH_ENABLED=true（演示/生产开鉴权）。
+    # 不覆盖的话被测服务会开鉴权、而脚本不带签名 → 全部 401，
+    # 业务用例会成片失败且看不出根因。
+    env["AUTH_ENABLED"] = "false"
+
 build_tmp_db(env)
 
 log = open(SERVER_LOG, "w", encoding="utf-8")
@@ -227,6 +250,20 @@ try:
         raise SystemExit(1)
 
     with httpx.Client(base_url=BASE, timeout=20) as c:
+        # 每个请求按它声明（query / body 里的 user_id）的身份现签三头。
+        # 现签是必须的：服务端开了防重放，一个签名只能用一次，缓存复用第二个请求就 401。
+        sign_helper.install_declared_identity(c)
+
+        print("\n[0] 鉴权链路自检")
+        auth_state = sign_helper.server_auth_state(c)
+        if auth_state:
+            bare_status = sign_helper.probe_auth(c)
+            check("鉴权开启时裸请求被拦截", bare_status in (401, 403), f"裸请求状态码={bare_status}")
+        elif auth_state is None:
+            print("  [SKIP] 服务端没有 /api/auth/session（老版本），跳过鉴权自检")
+        else:
+            print("  [SKIP] 鉴权未开启；设 TEST_AUTH=1 可在开启鉴权的前提下复跑本脚本")
+
         print("\n[1] 健康检查")
         r = c.get("/health")
         d = payload_of(r)

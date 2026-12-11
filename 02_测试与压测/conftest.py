@@ -15,7 +15,9 @@ TracedTask 的追踪能力对外表现就是一行 JSON 日志，业务侧靠它
 
 import json
 import logging
+import os
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -26,8 +28,48 @@ SRC_DIR = CURRENT_DIR.parent / "01_项目源码"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+# ---------------- 单元测试的数据库后钉死 ----------------
+# 必须在这里钉，而不是在各测试文件自己的顶部：pytest 是「先导入全部测试模块，
+# 再逐个执行」，所以只要有一个模块（比如 import main 的那种）先跑起来，
+# config 就已经按默认值读完环境变量、db.engine 也建好了，后导入的文件再
+# setdefault 完全无效——现象就是「单独跑 test_auth_bff 全过，整包跑却报
+# sqlalchemy Can't connect to MySQL」。conftest 是最早被导入的文件，
+# 在这里设环境变量才能保证一致性。
+# 用 setdefault：显式传了 DB_BACKEND 的环境（比如刻意连 MySQL 的验收）不被覆盖。
+# 每个进程一个独立的 sqlite 文件，避免并行/残留数据互相污染。
+os.environ.setdefault("DB_BACKEND", "sqlite")
+# 同上：.env 默认开鉴权，而单元测试大量直接打 TestClient 且不带签名头。
+# 这里钉死关闭；需要验鉴权的用例（test_auth*.py）自己用 override_secret +
+# 显式开关注入，不依赖 .env。
+os.environ.setdefault("AUTH_ENABLED", "false")
+os.environ.setdefault(
+    "SQLITE_PATH",
+    str(Path(tempfile.gettempdir()) / ("dianshang_pytest_%d.db" % os.getpid())),
+)
+
 #: TracedTask 使用的 logger 名（celery/utils/log.py 的 get_logger('celery.trace')）
 TRACE_LOGGER_NAME = "celery.trace"
+
+
+# ---------------- Windows 下的 pytest 临时目录 ----------------
+# pytest 会给「当前」临时目录建一个 <名字>current 的符号链接，方便人肉找最新的
+# 一次运行产物。Windows 普通进程没有创建/删除符号链接的权限，于是：
+#   1) 创建链接时被静默忽略（pytest 自己 try/except 了，看不出问题）；
+#   2) 但一旦链接真的存在（第一次以管理员权限跑过，或历史遗留），后面每次
+#      清理都会抛 PermissionError: [WinError 5]，直接表现为用例 setup ERROR
+#      ——看起来像测试挂了，实际是被临时目录绊住。
+# 处理办法：把建链接的函数换成空实现（只影响「最新一次运行」这个便利功能，
+# 不影响任何用例语义）；同时 pytest.ini 用 --basetemp 固定临时目录，
+# 避免落到 %TEMP%\pytest-of-<用户>\ 那种带全局清理的 numbered 目录里。
+try:  # pragma: no cover - 纯环境适配
+    import _pytest.pathlib as _pytest_pathlib
+
+    def _noop_force_symlink(*args, **kwargs):
+        return None
+
+    _pytest_pathlib._force_symlink = _noop_force_symlink
+except Exception:  # pytest 内部结构变化时不影响测试本身
+    pass
 
 
 class _TraceLogCollector(logging.Handler):
