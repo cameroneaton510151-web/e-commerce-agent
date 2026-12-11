@@ -19,6 +19,8 @@
 import hmac
 import hashlib
 import os
+import random
+import uuid
 import sys
 import tempfile
 import time
@@ -42,10 +44,28 @@ SECRET = "unit-test-secret"
 
 @pytest.fixture
 def auth_on(monkeypatch):
-    """打开鉴权并给定密钥，用例结束自动还原。"""
+    """打开鉴权并给定密钥，用例结束自动还原。
+
+    **明确关掉防重放**：签名只精确到秒，同一秒内对同一身份算出来的签名完全一样，
+    开着防重放时「第二个用例复用上一秒的签名」会被判成重放而返回 401，
+    那就不是本层要测的东西了。防重放本身单独由 ``TestReplayProtection`` 覆盖。
+    """
     monkeypatch.setattr(config, "AUTH_ENABLED", True)
     monkeypatch.setattr(config, "AUTH_SECRET", SECRET)
+    monkeypatch.setattr(config, "AUTH_SECRETS", [SECRET])
     monkeypatch.setattr(config, "AUTH_TIME_WINDOW", 300)
+    monkeypatch.setattr(config, "AUTH_REPLAY_PROTECTION", False)
+    return config
+
+
+@pytest.fixture
+def auth_on_replay(monkeypatch):
+    """打开鉴权 + 打开防重放，只给防重放用例用。"""
+    monkeypatch.setattr(config, "AUTH_ENABLED", True)
+    monkeypatch.setattr(config, "AUTH_SECRET", SECRET)
+    monkeypatch.setattr(config, "AUTH_SECRETS", [SECRET])
+    monkeypatch.setattr(config, "AUTH_TIME_WINDOW", 300)
+    monkeypatch.setattr(config, "AUTH_REPLAY_PROTECTION", True)
     return config
 
 
@@ -130,6 +150,10 @@ class TestVerifySignature:
     def test_missing_secret_refuses_instead_of_passing(self, auth_off, monkeypatch):
         """密钥没配就拒绝服务，绝不静默放行——这是「假安全」的常见来源。"""
         monkeypatch.setattr(config, "AUTH_ENABLED", True)
+        # 显式清空密钥：.env 默认开鉴权且配了真密钥，只翻开关会直接走正常验签
+        # 返回 401，测不到「开了鉴权但没密钥」这条分支
+        monkeypatch.setattr(config, "AUTH_SECRETS", [])
+        monkeypatch.setattr(config, "AUTH_SECRET", "")
         with pytest.raises(HTTPException) as exc:
             auth.verify_signature(1, _now_ts(), "x" * 64)
         assert exc.value.status_code == 500
@@ -235,3 +259,90 @@ class TestApiLevel:
         }
         resp = client.get("/api/cart", params={"user_id": 1}, headers=headers)
         assert resp.status_code not in (401, 403)
+
+
+class TestReplayProtection:
+    """防重放：同一个签名只认一次。
+
+    为什么值得单独测：时间窗内的签名本身是「可重复使用的凭证」，
+    没有这一层，抓到一次请求就能在 5 分钟内无限重放（下单有 request_id 幂等兜底，
+    购物车加减没有，重放就是刷库存）。
+    """
+
+    def _sign(self, user_id):
+        ts = _now_ts()
+        return {
+            "X-User-Id": str(user_id),
+            "X-Timestamp": ts,
+            "X-Sign": auth.build_signature(user_id, ts),
+        }
+
+    def test_second_use_rejected(self, client, auth_on_replay):
+        headers = self._sign(9)          # 用 9 号身份，避免与其他用例的 nonce 撞车
+        first = client.get("/api/cart", params={"user_id": 9}, headers=headers)
+        assert first.status_code not in (401, 403), first.text
+        second = client.get("/api/cart", params={"user_id": 9}, headers=headers)
+        assert second.status_code == 401
+        assert "已被使用" in second.json()["detail"]
+
+    def test_switch_off_allows_reuse(self, client, auth_on_replay, monkeypatch):
+        monkeypatch.setattr(config, "AUTH_REPLAY_PROTECTION", False)
+        headers = self._sign(8)
+        codes = [
+            client.get("/api/cart", params={"user_id": 8}, headers=headers).status_code
+            for _ in range(3)
+        ]
+        assert codes == [200, 200, 200], codes
+
+    # ---------- nonce：让防重放不误杀同秒并发 ----------
+
+    def test_nonce_makes_same_second_requests_distinct(self, client, auth_on_replay):
+        """同一秒里的多个请求各自带 nonce，必须全部放行。
+
+        这是这套机制最容易踩的坑：签名只精确到秒，不带 nonce 时同一秒对同一身份
+        算出来的签名一模一样，后端开的防重放会把第二个请求当成攻击者重放。
+        """
+        codes = []
+        for _ in range(3):
+            headers = auth.sign_headers(7)
+            codes.append(
+                client.get("/api/cart", params={"user_id": 7}, headers=headers).status_code
+            )
+        assert codes == [200, 200, 200], codes
+
+    def test_same_nonce_replayed_rejected(self, client, auth_on_replay):
+        """nonce 相同、其他头也相同 = 同一个签名重放，必须拒。
+
+        nonce 必须每次运行都不同：判重键落在 Redis 上且 TTL 等于签名有效期，
+        用写死的 nonce 时，第二次跑回归会因为上一次的键还没过期而必然失败
+        ——那不是代码错了，是测试自己不可重复执行。
+        """
+        nonce = "nonce-" + uuid.uuid4().hex
+        headers = auth.sign_headers(6, nonce=nonce)
+        first = client.get("/api/cart", params={"user_id": 6}, headers=headers)
+        assert first.status_code == 200, first.text
+        second = client.get("/api/cart", params={"user_id": 6}, headers=headers)
+        assert second.status_code == 401
+        assert "已被使用" in second.json()["detail"]
+
+    def test_unbound_nonce_cannot_bypass_replay(self, client, auth_on_replay):
+        """nonce 没进签名时，改 nonce 不能绕过判重。
+
+        否则任何人都可以拿一个旧签名、每次换一个 X-Nonce 无限重放，
+        防护形同虚设——所以只有验签确认 nonce 参与了 HMAC，才允许用它做判重键。
+        """
+        ts = _now_ts()
+        # 身份也随机：旧格式签名只到秒，同一秒内重复跑本用例会撞上上一次的判重键
+        uid = random.randint(1000, 9999)
+        base = {
+            "X-User-Id": str(uid),
+            "X-Timestamp": ts,
+            "X-Sign": auth.build_signature(uid, ts),   # 旧格式：不含 nonce
+        }
+        first = client.get("/api/cart", params={"user_id": uid},
+                           headers={**base, "X-Nonce": "n1"})
+        assert first.status_code == 200, first.text
+        second = client.get("/api/cart", params={"user_id": uid},
+                            headers={**base, "X-Nonce": "n2"})
+        assert second.status_code == 401
+        assert "已被使用" in second.json()["detail"]
