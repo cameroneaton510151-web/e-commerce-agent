@@ -206,6 +206,7 @@ kombu 5.7 起在 Redis transport 里启用了两项 Redis 6.2+ 语法（`ZADD ..
 | --- | --- | --- | --- |
 | `REFRESH_BINDING` 内置 Lua 脚本用的 `ZADD ... GT` | worker 消费消息时刷新 visibility timeout | `@user_script:5: ERR syntax error` | `COMPAT_REFRESH_BINDING` 用 `ZSCORE` + 条件 `ZADD` 复刻 GT 语义（只在 score 变大时写入） |
 | `qos.restore_visible` 调用 `client.zrange(..., desc=True, byscore=True)` | worker mingle：`send_hello → control.hello → broadcast → pidbox._collect → drain_events → maybe_restore_messages` | `ResponseError: value is not an integer or out of range` | `_compat_restore_visible` 改用 `ZREVRANGEBYSCORE` |
+| `protocol` 默认 `None`（先试 RESP3、失败回落 RESP2） | 每条连接建立时（worker 一次启动刷十几条） | `WARNING: ... does not support HELLO (RESP3). Falling back to RESP2.` | `_patch_resp2_protocol`：在 kombu `Channel._connparams` 与 celery `RedisBackend.__init__` 两处注入 `protocol=2` |
 
 踩坑细节：
 
@@ -214,7 +215,12 @@ kombu 5.7 起在 Redis transport 里启用了两项 Redis 6.2+ 语法（`ZADD ..
 - `apply_patch()` 做成幂等：二次调用返回 `False` 且脚本不会被重复改写；
 - 补丁由 `01_项目源码\tasks\celery_app.py` 顶部 `import celery.contrib.redis_lua_compat` 触发，
   位置必须在 `import celery` 之后、读取 `config.REDIS_URL` 之前，保证「先打补丁、后建连接」；
-- 所有自建 Redis 客户端显式 `protocol=2`，规避 Redis 5.0 的 RESP3 `HELLO` 警告。
+- **`transport_options={'protocol': 2}` 是无效写法**：kombu 5.7 的 `from_transport_options`
+  白名单里没有 `protocol`，`RedisBackend.connparams` 同样是硬编码字段表，两边都不透传
+  （`test_kombu_connparams_declare_resp2` 里有一条断言直接把这件事钉住）。所以只能 patch
+  参数生成点，不能指望配置层；
+- 项目自建的 `cache_utils.py` 与 `celery/contrib/redis_beat.py` 是直接
+  `Redis.from_url(..., protocol=2)`，不经上述两条路，无需额外处理。
 
 补丁验证（真实 Redis 5.0.14.1）：
 
@@ -225,6 +231,8 @@ PATCHED=True
 更小 TTL          → 不覆盖（True）；更大 TTL → 前移（True）
 SWEEP_BINDINGS    → Redis 5.0 可用（清理条数=0）
 二次 apply_patch  → False（幂等，脚本未被改写）
+protocol 实测     → broker pool=2 / backend connparams=2 / beat=2 / cache=2
+HELLO 警告        → 0 条（此前 worker 启动刷 4 条以上）
 ```
 
 ## 六、项目侧接入
@@ -268,6 +276,15 @@ SWEEP_BINDINGS    → Redis 5.0 可用（清理条数=0）
 | 真实环境加载校验 | `beat_scheduler=celery.contrib.redis_beat:RedisScheduler`；`tasks.scan_timeout_orders` 基类为 `TracedTask`；`idempotent=False`、`trace_args=False` 默认值未被污染 |
 | 修复项 | Retry 分支释放幂等键、`trace_args=True` 参数预览生效、`idempotency_key` 签名冲突 |
 
+**扫描链路保护补齐后复跑（2026-12-10，`02_测试与压测` 全量）：**
+
+| 项 | 结果 |
+| --- | --- |
+| 全量回归 | **148 passed**，failures 0 / errors 0 / skipped 0（23.37s，退出码 0）；改造前 124 passed，**净增 24 个用例，无既有用例被删改** |
+| 新增用例文件 | `test_scan_timeout_protection.py`（24 个），单跑 24 passed（8.16s） |
+| 真库校验 | 真连 MySQL 8 读回 `innodb_lock_wait_timeout=5` / `lock_wait_timeout=5` / `max_execution_time=15000`，并在真实事务里跑通 `SELECT ... FOR UPDATE SKIP LOCKED` |
+
+
 压测关键指标（v5.7.0 复跑）：
 
 | 场景 | QPS | p99 | 关键校验 |
@@ -295,6 +312,12 @@ SWEEP_BINDINGS    → Redis 5.0 可用（清理条数=0）
 02:00:00  校验：ORDER_STATUS=cancelled / CANCEL_REASON=timeout_unpaid
           STOCK_NOW=119（117 → 119，期望 119）/ REFUND_LOG_COUNT=1（refund qty=+2）
 ```
+
+> 注：上表是补齐扫描保护**之前**的实测输出。补齐后 `scan_timeout_orders` 的返回值
+> 从 `{processed_count, error_count}` 扩为 `{processed_count, error_count, skipped_count, duration_ms}`，
+> 并在三种情况下多带 `note`：`no_timeout_order`（无超时单）、`previous_scan_running`（上一轮还在跑，本轮让路）、
+> `budget_exceeded` + `aborted=true`（超预算中止）。老字段名未变，只增不改，调用方无需改代码。
+> 设计与验证见第九节。
 
 定制模块动态验证（v5.7.0 复测）：
 
@@ -324,7 +347,149 @@ SWEEP_BINDINGS    → Redis 5.0 可用（清理条数=0）
 6. 首次拉 worker 会命中 Redis 6.2+ 语法坑，落地 `redis_lua_compat.py` 并在 `tasks/celery_app.py` 顶部导入（见第五章）；
 7. 跑第七节全部测试 + 超时取消链路 + 定制模块动态验证，全绿后收尾。
 
-## 九、已知限制
+## 九、定时扫描链路的并发与超时保护
+
+排查「订单超时自动取消」时发现三处**注释写了、代码没做**的缺陷，连同补查出的两处（④手动取消、⑤用户取消接口），共五处，本轮补齐。
+定这条链路前先明确一个前提，否则后面所有设计都会被带偏：
+
+> **Windows 上只能用 `--pool=solo`，而这个池不实现硬超时中断。**
+> `celery/concurrency/solo.py` 的 `TaskPool.apply_async` 只是同步调用 `on_apply`，
+> 池类上只有 `on_hard_timeout` / `on_soft_timeout` 两个日志回调，没有 `time_limit` 相关实现。
+> 所以 `celery_app.py` 里的 `task_time_limit=60` / `task_soft_time_limit=50`
+> 在本部署下**不产生任何保护作用**——任务卡在一条 SQL 上，Celery 不会掐断它，只会一直等。
+> 那两项保留只是为了将来换到 prefork / gevent 池（Linux 部署）时生效，**不能当兜底**。
+> 真正的兜底必须落在两个不依赖 Celery 内部机制的地方：数据库连接层、任务自己的运行守卫。
+
+| 缺陷 | 排查到的实际情况 | 后果 |
+| --- | --- | --- |
+| ① 防重复只写在注释里 | 文件头注释与 docstring 都写着「用 FOR UPDATE 跳过已被其他进程处理的订单」，全项目 grep `for_update` / `FOR UPDATE` **只命中注释本身**，代码没有任何锁 | 多 worker 时同一单被两个进程各回补一次库存，库存虚增 |
+| ② 卡死不可观测 | solo 池不中断、`time_limit` 无效，全测试目录 grep `time_limit` / `SoftTimeLimit` / `TimeLimitExceeded` **零命中**，这层保护从未被验证 | 任务卡住只能靠人肉发现，无日志无告警 |
+| ③ 锁等待与语句无上限 | 未设 `innodb_lock_wait_timeout`（MySQL 默认 **50 秒**），beat 每分钟一投、solo 单进程串行 | 某行被长事务锁住 → 本轮干等 50s → 后续每分钟持续堆积，业务静默停摆 |
+| ④ 手动取消不回补库存（补查） | `tasks.cancel_single_order` 只把 `status` 改成 `cancelled` 就返回（`01_项目源码\tasks\cancel_timeout_orders.py`），不回补库存，且是「先查后改」 | 运营先手动取消、扫描任务后扫到（它只捞 `pending` 单）→ 这单库存**永远不会回补**，商品被永久占用；与扫描任务并发时双方都能通过状态校验 |
+| ⑤ 用户取消接口同样「先查后改」（补查） | `api/order_api.py` 的 `POST /api/orders/{order_no}/cancel` 先 `if status != pending: raise`，再无条件 `UPDATE product SET stock = stock + qty` 回补，最后才改订单状态 | 用户连点两次、前端重试、或用户取消与扫描任务撞同一单时，**两次请求都能通过状态校验**，库存被回补两遍（库存虚增）；此时订单侧状态只改一次，肉眼看不出来 |
+
+### 9.1 多进程不重复回补：原子抢占 + SKIP LOCKED 双保险
+
+`01_项目源码\tasks\cancel_timeout_orders.py` 里拆出四个可单独测试的函数：
+
+| 函数 | 作用 | 关键点 |
+| --- | --- | --- |
+| `_pending_query(session, now, limit)` | 取本轮要处理的超时订单 | MySQL / MariaDB 下带 `with_for_update(skip_locked=True)`；别的事务锁住的行**直接跳过**，不互相等待。SQLite 没有行锁，显式判断方言后不加锁 |
+| `_claim_order(session, order_id, cancel_reason=TIMEOUT)` | 原子抢占 | `UPDATE order SET status=cancelled WHERE id=? AND status='pending'`，**谁把 `rowcount` 改成 1 谁才去回补库存**；`synchronize_session=False` 避免 ORM 缓存干扰 rowcount；`cancel_reason` 可传参，手动取消复用时只换原因 |
+| `_refund_stock(session, order_no, detail_list, stock_reason=TIMEOUT_CANCEL_REFUND)` | 回补库存并写流水 | 用 `stock = stock + qty` **原位加法**，不是「先查后写」，避免两个人同时读到 100 都写回 105 的丢失更新；流水回读用 `select(Product.stock)` 只查列，不信 session 里的旧对象；商品不存在直接抛异常让整单回滚，不留「订单已取消、库存没回补」的烂账；`stock_reason` 区分超时回补（`timeout_cancel_refund`）与人工回补（`manual_adjust`） |
+| `_invalidate_product_cache(product_ids)` | 缓存失效 | 缓存是加速项，异常一律吞掉，不能因为 Redis 挂了就不取消订单 |
+
+为什么两层都要：
+
+- `SKIP LOCKED` 解决的是**「不要互相等」**——被别的 worker 锁住的行本轮直接跳过；
+- 条件 UPDATE 解决的是**「不许重复做」**——即使两个进程都拿到了同一单（比如 SQLite 或没走锁的路径），
+  也只有一个能把 `pending` 改成 `cancelled`，另一个 `rowcount=0` 直接跳过并计入 `skipped_count`。
+
+订单状态改动与库存回补在**同一个事务**里 commit，要么都生效要么都撤销。
+
+**同一套抢占逻辑复用到了手动取消（缺陷 ④）**：`cancel_single_order` 不再「先查状态再改」，
+而是先 `_claim_order(session, order_id, cancel_reason=reason)` 抢单、抢到才 `_refund_stock(..., stock_reason=MANUAL_ADJUST)`，
+抢不到直接返回 `{"success": False, "reason": "订单已被其他进程处理"}`。这样三点同时成立：
+
+- 手动取消**一定会回补库存**（旧实现漏掉了这一步）；
+- 运营连点两次、或运营取消与扫描任务同时发生，库存也**只回补一次**（由条件 UPDATE 的 `rowcount` 决出唯一赢家）；
+- 扫描任务只捞 `pending` 单，被手动取消的单自然不会再被扫到，`skipped_count` 保持 0，不是靠「跳过一次」来掩盖。
+
+**同一套抢占逻辑再复用到用户取消接口（缺陷 ⑤）**：`api/order_api.py` 的 `cancel_order`
+删掉了「先查状态再改」和手写回补循环，改为懒导入 `_claim_order` / `_refund_stock` /
+`_invalidate_product_cache`：抢占失败返回 400（状态码与旧实现一致，只是判负从「内存里的状态字段」
+换成数据库的条件 UPDATE），成功则订单状态与库存流水同一事务提交。这样用户侧的重复点击、
+用户取消与定时扫描撞单，都只可能有一个赢家把库存还回去。
+
+### 9.2 卡死可观测：运行标记 + 心跳 + 时间预算 + 证据落盘
+
+新增 `01_项目源码\tasks\scan_guard.py`（`ScanRunGuard`），用三个土办法，全部可在单元测试里直接验证：
+
+1. **运行标记文件** `<SCAN_STATE_DIR>/scan_timeout_orders.state.json`
+   （`run_id` / `pid` / `hostname` / `task_id` / 心跳时间 / `stage` / 当前订单号 / 已处理数）：
+   - 上一轮心跳**新鲜**（`age < SCAN_STALE_SECONDS=120`）→ 本轮**直接跳过**，
+     返回 `{"processed_count": 0, "note": "previous_scan_running", "overlap": true, ...}`，
+     从源头掐掉「beat 每分钟再压一个任务进来」的堆积；
+   - 上一轮心跳**停了很久** → 判定卡死，把旧标记整段写成证据，然后**接管**（不能让一次卡死永久堵住整条链路）。
+   标记用「先写 `.tmp` 再 `os.replace`」原子落盘，读端不会看到半个 JSON。
+2. **看门狗线程 + 单轮预算** `SCAN_BUDGET_SECONDS=45`（严格小于 beat 的 60 秒周期）：
+   超预算就把本轮标记为中止，主循环每处理一单前检查一次 `should_abort()`，尽快收工。
+3. **证据落盘**：卡死 / 超预算往 `<SCAN_STATE_DIR>/scan_timeout_orders.stalled.jsonl`
+   追加一行 JSON Lines（`event` / `detected_at` / `run_id` / `pid` / `stage` /
+   `current_order_no` / `elapsed_seconds` / `budget_seconds` / 旧标记快照），
+   同时打一条 `event=scan.budget_exceeded` 的 **ERROR** 日志，日志采集可以直接接告警规则。
+
+**能力边界（不过度承诺）**：Python 强杀不了一个卡在 C 层（数据库驱动）里的线程，
+所以这里的「中止」是**不再开始新的订单**，不是「立刻掐断当前这条 SQL」。
+当前这条 SQL 的时长由 9.3 的连接层上限兜住——两层配合才闭环。
+
+### 9.3 锁等待与语句执行上限：连接级 GUARD
+
+`01_项目源码\db.py` 新增 `apply_connection_guards()` + `event.listen(engine, "connect", _on_connect)`，
+每条新建连接在建立时就把上限设好，业务代码不用关心：
+
+| 方言 | 会话变量 / PRAGMA | 默认值 | 作用 |
+| --- | --- | --- | --- |
+| MySQL / MariaDB | `innodb_lock_wait_timeout` | `DB_LOCK_WAIT_TIMEOUT=5` 秒 | 等不到行锁 5 秒就报错，不干等默认的 50 秒 |
+| MySQL / MariaDB | `lock_wait_timeout` | 同上 | 元数据锁（DDL 相关）等待上限 |
+| MySQL / MariaDB | `max_execution_time` | `DB_STATEMENT_TIMEOUT_MS=15000` | 单条 SELECT 执行上限，防止一条慢查询拖死整轮扫描 |
+| SQLite | `PRAGMA busy_timeout` | `DB_BUSY_TIMEOUT_MS=5000` | SQLite 的等锁上限（本项目测试与轻量部署也用 SQLite） |
+
+老版本 MySQL 不认 `max_execution_time` 时只跳过这一项、其余上限照常生效，不抛异常。
+
+### 9.4 排队堆积防护：expires 必须小于触发间隔
+
+`tasks/celery_app.py` 的 `beat_schedule` 给扫描任务加了过期时间：
+
+```python
+SCAN_TASK_EXPIRES_SECONDS = int(os.getenv("SCAN_TASK_EXPIRES_SECONDS", "50") or 50)
+"options": {"expires": SCAN_TASK_EXPIRES_SECONDS},
+```
+
+- 如果上一轮任务在队列里躺了 50 秒还没被 worker 消费（说明 worker 正卡着），
+  这一单再执行只会让队列更长、业务更慢，**直接让 broker 作废掉**；
+- 注意 `expires` **必须写在 `options` 里**：它会随 `apply_async` 原样下发；
+  写成 entry 的顶层键会直接 `TypeError`（`ScheduleEntry` 没有 `expires` 参数）。
+
+堆积防护是两道闸：broker 侧 `expires`（过期的任务作废）+ 任务侧运行标记（上一轮还活着时本轮跳过）。
+
+### 9.5 配置项一览（全部走环境变量，带默认值）
+
+| 配置 | 默认 | 含义 |
+| --- | --- | --- |
+| `SCAN_BUDGET_SECONDS` | 45 | 单轮扫描时间预算，必须 < beat 间隔 60s |
+| `SCAN_STALE_SECONDS` | 120 | 上一轮心跳超过多久算卡死，可被接管 |
+| `SCAN_STATE_DIR` | `LOG_DIR` | 运行标记与证据文件目录 |
+| `SCAN_TASK_EXPIRES_SECONDS` | 50 | 扫描任务在队列里的最长存活时间 |
+| `DB_LOCK_WAIT_TIMEOUT` | 5 | MySQL 行锁 / 元数据锁等待上限（秒） |
+| `DB_STATEMENT_TIMEOUT_MS` | 15000 | MySQL 单条语句执行上限（毫秒） |
+| `DB_BUSY_TIMEOUT_MS` | 5000 | SQLite busy_timeout（毫秒） |
+
+### 9.6 测试证据
+
+新增 `02_测试与压测\test_scan_timeout_protection.py`，**27 个用例全绿**（8.2s）：
+
+| 用例类 | 覆盖的缺陷 | 代表性用例 |
+| --- | --- | --- |
+| `TestDuplicateProtection` | ① | `test_claim_order_succeeds_exactly_once`（抢第二次返回 False，流水只有 1 条）、`test_second_worker_does_not_refund_again`（第二个 worker 不重复回补）、`test_concurrent_claim_succeeds_only_once`（多线程并发抢占只成一次）、`test_pending_query_uses_skip_locked_on_mysql` / `test_pending_query_has_no_lock_on_sqlite`（方言分支）、`test_refund_uses_in_place_increment`（断言生成的是 `stock + qty` 而非常量赋值） |
+| `TestStallObservability` | ② | `test_previous_running_scan_is_skipped`、`test_stalled_previous_run_is_recorded_then_taken_over`、`test_budget_exceeded_stops_scan_and_leaves_evidence`、`test_marker_records_progress_for_postmortem`、`test_no_timeout_order_keeps_return_contract` |
+| `TestDbGuards` | ③ | `test_mysql_session_guards_applied`（三条 SET SESSION 语句）、`test_mysql_guard_tolerates_unsupported_variable`（老版本 MySQL 降级）、`test_sqlite_busy_timeout_applied`、`test_connect_listener_attached_to_engine`、`test_real_mysql_connection_reports_guards` / `test_real_mysql_accepts_skip_locked`（**真连 MySQL 8 校验**，不是 mock） |
+| `TestQueueBackpressure` | 排队堆积防护（9.4） | `test_beat_entry_carries_expires_in_options`、`test_expires_shorter_than_trigger_interval`、`test_schedule_entry_builds_with_expires`、`test_redis_scheduler_persists_expires`（真写 Redis，用独立 namespace） |
+| `TestUserCancelApiConsistency` | ⑤（补查缺陷） | `test_api_cancel_refunds_stock_once`（HTTP 取消后库存回到 100、`user_cancel_refund` 流水 1 条）、`test_api_cancel_twice_refunds_only_once`（连点两次，第二次 400，库存只回补一次）、`test_api_cancel_then_scan_no_double_refund`（用户先取消再跑扫描：`processed_count=0` 且**不产生** `timeout_cancel_refund` 流水）。**用真实 FastAPI 应用 + TestClient**，只覆盖 `get_db` 依赖到临时 SQLite 库 |
+| `TestManualCancelConsistency` | ④（补查缺陷） | `test_manual_cancel_refunds_stock`（手动取消后库存回到 100，`manual_adjust` 流水 1 条、`stock_before=97`/`stock_after=100`）、`test_manual_cancel_refunds_only_once`（连取消两次，第二次 `success=False`，库存只回补一次）、`test_manual_cancel_blocks_later_scan`（运营先取消再跑扫描：`processed_count=0`、`skipped_count=0`、库存 100，不漏也不重） |
+
+全量回归（`02_测试与压测\run_regression.ps1`）：**151 passed，failures 0、errors 0、skipped 0**（15.66s），
+本次改造前为 124 passed，净增 27 个用例，无既有用例被删改。
+
+### 9.7 仍未闭环的点
+
+1. `max_execution_time` 只对 `SELECT` 生效，`UPDATE` 的长事务时长仍由 `innodb_lock_wait_timeout` 间接约束；
+2. 卡死接管依赖「心跳文件」，如果整个 worker 进程被 `kill -9` 且状态目录不可写，
+   接管会退化成直接按无标记运行（业务优先，但会少一份证据）；
+3. 多机部署时 `SCAN_STATE_DIR` 必须是共享存储（或换成 Redis 标记），
+   否则每台机器的标记互相看不见，运行标记这层退化为单机互斥——条件 UPDATE 仍能保证不重复回补。
+
+## 十、已知限制
 
 1. `crontab` 编解码只覆盖 5 个位置字段 + `_orig_kwargs`，自定义 `solar` / `sunrise` 类调度不支持持久化；
 2. `version` 依赖 Redis 单实例的 `INCR` 原子性，集群分片场景需改造 key 路由；
@@ -332,5 +497,8 @@ SWEEP_BINDINGS    → Redis 5.0 可用（清理条数=0）
    `Retry` 与抛异常会主动释放键（否则重排的那次执行会被判成 duplicate 空转），
    `Ignore` 分支保留键、视为业务已处理；跨 broker 重投的极端时序下仍建议业务侧用数据库唯一键兜底；
 4. Celery 5.7.0 在 Windows 上同样不支持 prefork，worker 必须 `--pool=solo`，
-   该限制与本次定制无关，属官方平台限制。
+   该限制与本次定制无关，属官方平台限制。**并且这个池不实现硬超时中断**
+   （`celery/concurrency/solo.py` 只保留 `on_hard_timeout` / `on_soft_timeout` 两个日志回调），
+   所以 `task_time_limit` / `task_soft_time_limit` 在该部署下不产生保护作用，
+   真正兜底是连接层 GUARD + `tasks/scan_guard.py`，详见第九节；
 *（内容由AI生成，仅供参考）*
