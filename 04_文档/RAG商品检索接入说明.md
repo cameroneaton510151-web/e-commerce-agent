@@ -126,9 +126,9 @@ tool_search_products(keyword, category, min_price, max_price, count)
 ## 7. 复现方式
 
 ```powershell
-cd C:\Users\吕世聪\Desktop\电商项目\01_项目源码
-C:\Users\吕世聪\Desktop\电商项目\00_运行环境\python虚拟环境\Scripts\python.exe rag\index_builder.py
-C:\Users\吕世聪\Desktop\电商项目\00_运行环境\python虚拟环境\Scripts\python.exe 02_测试与压测\test_core_logic.py
+cd %USERPROFILE%\Desktop\电商项目\01_项目源码
+%USERPROFILE%\Desktop\电商项目\00_运行环境\python虚拟环境\Scripts\python.exe rag\index_builder.py
+%USERPROFILE%\Desktop\电商项目\00_运行环境\python虚拟环境\Scripts\python.exe 02_测试与压测\test_core_logic.py
 ```
 
 前置条件：MySQL 3307、Redis 6380 均在监听；`config.py` 的 `MYSQL_URL` 指向 `127.0.0.1:3307/dianshang`。

@@ -135,7 +135,7 @@ Windows 没有 systemd，这里用「计划任务 + PowerShell 守护循环」�
 **一条命令跑完全部用例（推荐）**：双击项目根目录的 **`一键回归测试.bat`**，或命令行调用：
 
 ```bat
-cd /d C:\Users\吕世聪\Desktop\电商项目
+cd /d %USERPROFILE%\Desktop\电商项目
 一键回归测试.bat                            rem 全量（当前 233 项）
 一键回归测试.bat -Keyword auth              rem 只跑名称/内容匹配关键字的用例
 一键回归测试.bat -SkipEnvCheck -OpenReport  rem 跳过环境预检，跑完自动打开报告
@@ -146,10 +146,10 @@ cd /d C:\Users\吕世聪\Desktop\电商项目
 **单独跑某个脚本**：
 
 ```bat
-cd /d C:\Users\吕世聪\Desktop\电商项目
+cd /d %USERPROFILE%\Desktop\电商项目
 
 rem 全量用例（在 02_测试与压测 目录下跑；pytest.ini 已固定 testpaths/addopts，不用带参数）
-00_运行环境\python虚拟环境\Scripts\python.exe -m pytest 02_测试与压测 -q
+%USERPROFILE%\Desktop\电商项目\00_运行环境\python虚拟环境\Scripts\python.exe -m pytest 02_测试与压测 -q
 
 rem 端到端（MySQL 生产后端；去掉 set 行则走 SQLite）
 set TEST_BACKEND=mysql

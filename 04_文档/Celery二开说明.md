@@ -36,7 +36,7 @@ AIGC:
 | --- | --- |
 | 仓库 | https://github.com/celery/celery |
 | 版本 | v5.7.0（`python -c "import celery; print(celery.__version__)"` → `5.7.0`） |
-| 源码目录 | `C:\Users\吕世聪\Desktop\电商项目\00_运行环境\celery-5.7.0-src` |
+| 源码目录 | `%USERPROFILE%\Desktop\电商项目\00_运行环境\celery-5.7.0-src` |
 | 备份 | `celery-5.4.0-src.bak`、`Celery二开说明_5.4.0备份.md`（升级前的完整快照） |
 | 安装方式 | `pip install -e ./celery`（editable，site-packages 中 celery 指向源码目录） |
 | 依赖约束 | kombu 5.7.0、billiard 4.3.2、vine 5.1.0、amqp 5.4.2、click 8.5.1、packaging 26.3（kombu 5.7 钉死）、python-dateutil 2.9.0.post0、redis-py 8.2.0 |

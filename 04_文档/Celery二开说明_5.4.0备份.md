@@ -36,7 +36,7 @@ AIGC:
 | --- | --- |
 | 仓库 | https://github.com/celery/celery |
 | 版本 | v5.4.0（`celery beat --version` → `5.4.0 (opalescent)`） |
-| 源码目录 | `C:\Users\吕世聪\Desktop\电商项目\00_运行环境\celery-5.4.0-src` |
+| 源码目录 | `%USERPROFILE%\Desktop\电商项目\00_运行环境\celery-5.4.0-src` |
 | 安装方式 | `pip install -e ./celery`（editable，site-packages 中 celery 指向源码目录） |
 | 依赖约束 | kombu 锁定 5.3.7（兼容 Redis 5.0），不随 celery 升级联动 |
 
