@@ -1,0 +1,128 @@
+# ============================================================
+# AI 电商平台 —— 容器编排
+# ------------------------------------------------------------
+# 用法：
+#   docker compose up -d --build          启动（api + worker + beat + mysql + redis）
+#   docker compose logs -f api            看 API 日志
+#   docker compose ps                     看各容器与健康状态
+#   docker compose down                   停止（数据卷保留）
+#   docker compose down -v                停止并清空数据库
+#
+# 角色划分：
+#   api    : FastAPI（uvicorn），对外 8000
+#   worker : Celery worker，执行订单超时取消任务
+#   beat   : Celery beat，每分钟触发一次超时扫描
+#   mysql  : 业务库（宿主机不用装 MySQL）
+#   redis  : broker + 结果后端 + 缓存 + beat 调度表
+# ============================================================
+
+services:
+
+  # ---------- 基础设施 ----------
+  redis:
+    image: redis:7-alpine
+    container_name: ecom-redis
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    ports:
+      - "6380:6379"          # 宿主机沿用绿色版习惯端口 6380，避免和本机 6379 冲突
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  mysql:
+    image: mysql:8.0
+    container_name: ecom-mysql
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --default-authentication-plugin=mysql_native_password
+      # 与 .env.example 的 DB_LOCK_WAIT_TIMEOUT / DB_STATEMENT_TIMEOUT_MS 呼应：
+      # 单进程 worker 干等一分钟没有意义，交给 SQL 层先掐断
+      - --innodb-lock-wait-timeout=5
+    environment:
+      MYSQL_ROOT_PASSWORD: ecom_pass
+      MYSQL_DATABASE: dianshang
+      TZ: Asia/Shanghai
+    ports:
+      - "3307:3306"          # 宿主机沿用 3307
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-pecom_pass"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  # ---------- 应用（同一镜像，三个角色）----------
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ecom-platform:1.0.0
+    container_name: ecom-api
+    command: ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment: &app-env
+      DB_BACKEND: mysql
+      DB_URL: mysql+pymysql://root:ecom_pass@mysql:3306/dianshang?charset=utf8mb4
+      REDIS_URL: redis://redis:6379/0
+      # 容器内对外监听，鉴权必须开；密钥请在 .env 里给，不要用这里的占位值对外
+      AUTH_ENABLED: "true"
+      AUTH_SECRET: ${AUTH_SECRET:-change-me-in-dot-env-please}
+      AUTH_REPLAY_PROTECTION: "true"
+      AUTH_BFF_ENABLED: "true"
+      AUTH_COOKIE_SECURE: "false"          # 需 HTTPS 时改 true
+      AUTH_DEMO_LOGIN_ENABLED: "true"      # 接真实用户体系后必须置 false
+      LOG_TO_FILE: "true"
+      LOG_LEVEL: INFO
+      APP_NAME: ai-ecom-platform
+      APP_VERSION: 1.0.0
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://open.bigmodel.cn/api/paas/v4}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-glm-5.3-flash}
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./logs:/app/logs
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  worker:
+    image: ecom-platform:1.0.0
+    container_name: ecom-worker
+    # Linux 下有 fork，用官方推荐的 prefork 池；宿主机 Windows 才需要 --pool=solo。
+    # task_time_limit / soft_time_limit 在 prefork 下才真正生效（见 tasks/celery_app.py 注释）。
+    command: ["celery", "-A", "tasks.celery_app", "worker", "--loglevel=info", "--pool=prefork", "--concurrency=2"]
+    environment: *app-env
+    volumes:
+      - ./logs:/app/logs
+    depends_on:
+      api:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  beat:
+    image: ecom-platform:1.0.0
+    container_name: ecom-beat
+    command: ["celery", "-A", "tasks.celery_app", "beat", "--loglevel=info"]
+    environment: *app-env
+    volumes:
+      - ./logs:/app/logs
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  mysql-data:
+  redis-data:
