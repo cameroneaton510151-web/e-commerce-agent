@@ -88,6 +88,18 @@ tool_specs = [
     {
         "type": "function",
         "function": {
+            "name": "查购物车",
+            "description": "查当前用户购物车里已有的商品。用户问'我的购物车有什么'、'购物车里东西'、'我加了哪些'时用。注意：这是查询，不是加购",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "add_to_cart",
             "description": "把指定商品加入购物车。用户明确说'帮我加购物车'时才用",
             "parameters": {
@@ -104,41 +116,138 @@ tool_specs = [
 
 
 # ==================== 工具实现 ====================
-def tool_search_products(db: Session, params: Dict[str, Any]) -> Dict[str, Any]:
-    query = db.query(Product).filter(Product.is_on_sale == 1)
+# ★ RAG 检索接入参数
+# 召回放大倍数：语义检索的候选还要回数据库校验（可能已下架、价格已变），
+# 校验会掉一部分，所以先按 count 的若干倍召回，校验通过后再截断到 count
+RAG_RECALL_FACTOR = 3
+RAG_RECALL_MAX = 50
 
+
+def _to_product_dict(row, relevance=None) -> Dict[str, Any]:
+    """数据库行 → 工具返回的商品字典。字段与大模型看到的 schema 严格一致"""
+    item = {
+        "product_id": row.id,
+        "title": row.title,
+        "category": row.category,
+        "price": float(row.price),
+        "stock": row.stock,
+        "brand": row.brand,
+        "selling_points": (row.selling_points or "")[:80],
+    }
+    if relevance is not None:
+        # 新增字段：语义检索相关度，原有调用方不读它也不受影响
+        item["relevance"] = relevance
+    return item
+
+
+def _rag_search_candidates(
+    db: Session,
+    keyword: str,
+    category: str,
+    min_price,
+    max_price,
+    count: int,
+):
+    """
+    优先路线：走 RAG 混合检索（结构化过滤 + TF-IDF 向量召回 + 融合排序），
+    召回结果再回数据库校验在售状态和最新价格库存。
+
+    返回 (products, mode)。索引缺失 / 检索异常 / 校验后为空 → 返回 (None, "keyword")，
+    由调用方降级到原有的 SQL 模糊匹配。
+    """
+    try:
+        from rag.retriever import search_products as rag_search
+    except Exception as e:  # sklearn 等依赖缺失时不能让搜索工具直接崩
+        print(f"[RAG] 检索模块不可用，降级关键词搜索：{e}")
+        return None, "keyword"
+
+    recall = min(max(count * RAG_RECALL_FACTOR, count), RAG_RECALL_MAX)
+    hits = rag_search(
+        keyword,
+        category=category or None,
+        min_price=min_price,
+        max_price=max_price,
+        count=recall,
+    )
+    if not hits:
+        # 索引文件不存在，或检索没有任何候选
+        return None, "keyword"
+
+    # 融合分里含库存热度分，文本相似度为 0 的候选纯属噪声（和查询毫无重叠），先剔掉
+    hits = [h for h in hits if (h.get("relevance") or 0) > 0]
+    if not hits:
+        return None, "keyword"
+
+    id_list = [h["product_id"] for h in hits if h.get("product_id")]
+    if not id_list:
+        return None, "keyword"
+
+    # ★ 索引是离线快照，价格/库存/在售状态都可能过期，
+    #   所以这些一律以数据库为准，索引只用来决定"谁更相关"和排序
+    rows = (
+        db.query(Product)
+        .filter(Product.id.in_(id_list), Product.is_on_sale == 1)
+        .all()
+    )
+    alive = {row.id: row for row in rows}
+
+    products: List[Dict[str, Any]] = []
+    for hit in hits:
+        row = alive.get(hit.get("product_id"))
+        if row is None:
+            continue  # 索引里有、数据库里已下架或已删除
+        if min_price is not None and float(row.price) < float(min_price):
+            continue
+        if max_price is not None and float(row.price) > float(max_price):
+            continue
+        products.append(_to_product_dict(row, relevance=hit.get("relevance")))
+        if len(products) >= count:
+            break
+
+    if not products:
+        return None, "keyword"
+    return products, "rag"
+
+
+def tool_search_products(db: Session, params: Dict[str, Any]) -> Dict[str, Any]:
     keyword = (params.get("keyword") or "").strip()
     category = (params.get("category") or "").strip()
     min_price = params.get("min_price")
     max_price = params.get("max_price")
     count = min(int(params.get("count") or 5), 10)
 
-    if keyword:
-        fuzzy = f"%{keyword}%"
-        query = query.filter(Product.title.like(fuzzy) | Product.selling_points.like(fuzzy))
-    if category:
-        query = query.filter(Product.category == category)
-    if min_price is not None:
-        query = query.filter(Product.price >= min_price)
-    if max_price is not None:
-        query = query.filter(Product.price <= max_price)
+    products = None
+    search_mode = "keyword"
 
-    result = query.order_by(Product.price.asc()).limit(count).all()
+    # 第一步：有关键词就先走 RAG 混合检索（语义召回，能命中"低延迟""人体工学"这类描述）
+    if keyword:
+        products, search_mode = _rag_search_candidates(
+            db, keyword, category, min_price, max_price, count
+        )
+
+    # 第二步：没关键词 / 索引缺失 / 语义检索无命中 → 降级原有 SQL 模糊匹配
+    if products is None:
+        search_mode = "keyword"
+        query = db.query(Product).filter(Product.is_on_sale == 1)
+
+        if keyword:
+            fuzzy = f"%{keyword}%"
+            query = query.filter(Product.title.like(fuzzy) | Product.selling_points.like(fuzzy))
+        if category:
+            query = query.filter(Product.category == category)
+        if min_price is not None:
+            query = query.filter(Product.price >= min_price)
+        if max_price is not None:
+            query = query.filter(Product.price <= max_price)
+
+        result = query.order_by(Product.price.asc()).limit(count).all()
+        products = [_to_product_dict(x) for x in result]
 
     return {
-        "found_count": len(result),
-        "products": [
-            {
-                "product_id": x.id,
-                "title": x.title,
-                "category": x.category,
-                "price": float(x.price),
-                "stock": x.stock,
-                "brand": x.brand,
-                "selling_points": (x.selling_points or "")[:80],
-            }
-            for x in result
-        ],
+        "found_count": len(products),
+        # 新增字段：告诉调用方这次结果来自语义检索还是关键词模糊匹配（便于排查与观测）
+        "search_mode": search_mode,
+        "products": products,
     }
 
 
@@ -196,6 +305,55 @@ def tool_get_my_orders(db: Session, params: Dict[str, Any], user_id: int) -> Dic
     return {"order_count": len(rows), "orders": rows}
 
 
+def tool_get_my_cart(db: Session, params: Dict[str, Any], user_id: int) -> Dict[str, Any]:
+    """
+    查当前用户购物车里已有的商品。
+    ★ 补这个工具的原因：之前只有 add_to_cart（加入购物车），没有查询能力，
+      用户问「我的购物车有什么」时模型只能硬挑一个最像的工具，结果调成了加购，
+      还能凭空回答「购物车为空」——实际库里是有商品的。
+    """
+    if not user_id:
+        return {"error": "未识别到用户身份"}
+
+    rows = (
+        db.query(CartItem, Product)
+        .join(Product, CartItem.product_id == Product.id)
+        .filter(CartItem.user_id == user_id)
+        .order_by(CartItem.added_at.desc())
+        .all()
+    )
+
+    if not rows:
+        return {"item_count": 0, "items": [], "prompt": "购物车是空的"}
+
+    items = []
+    total_amount = 0.0
+    total_quantity = 0
+    for cart_item, product in rows:
+        subtotal = round(float(product.price) * cart_item.quantity, 2)
+        total_amount += subtotal
+        total_quantity += cart_item.quantity
+        items.append(
+            {
+                "product_id": product.id,
+                "title": product.title,
+                "price": float(product.price),
+                "quantity": cart_item.quantity,
+                "subtotal": subtotal,
+                "added_at": cart_item.added_at.strftime("%Y-%m-%d %H:%M")
+                if cart_item.added_at
+                else "",
+            }
+        )
+
+    return {
+        "item_count": len(items),
+        "total_quantity": total_quantity,
+        "total_amount": round(total_amount, 2),
+        "items": items,
+    }
+
+
 def tool_add_to_cart(db: Session, params: Dict[str, Any], user_id: int) -> Dict[str, Any]:
     if not user_id:
         return {"error": "未识别到用户身份，无法加购物车"}
@@ -238,10 +396,12 @@ def execute_tool(
             result = tool_get_product_detail(db, params)
         elif tool_name == "查我的订单":
             result = tool_get_my_orders(db, params, user_id)
+        elif tool_name == "查购物车":
+            result = tool_get_my_cart(db, params, user_id)
         elif tool_name == "add_to_cart":
             result = tool_add_to_cart(db, params, user_id)
         else:
-            return {"error": f"未知工具：{tool_name}，可用工具为：搜索商品 / 查商品详情 / 查我的订单 / 加入购物车"}
+            return {"error": f"未知工具：{tool_name}，可用工具为：搜索商品 / 查商品详情 / 查我的订单 / 查购物车 / 加入购物车"}
     except Exception as e:
         return {"error": f"工具执行异常：{type(e).__name__}: {str(e)[:200]}"}
 

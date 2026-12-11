@@ -113,7 +113,7 @@ def show_index_summary():
     with open(index_file, "rb") as f:
         index = pickle.load(f)
     print(f"[索引概况] 商品数：{len(index['Product'])}")
-    print(f"[索引概况] 词表维度：{index.get('词表大小', '未知')}")
+    print(f"[索引概况] 词表维度：{index.get('vocab_size', '未知')}")
     print(f"[索引概况] 文件大小：{index_file.stat().st_size / 1024:.1f} KB")
 
 
@@ -124,12 +124,12 @@ if __name__ == "__main__":
     success = build_index()
     if success:
         print("\n验证一下：检索「打游戏不卡的耳机」")
-        from rag.retrieve import search_products
+        from rag.retriever import search_products
 
         result = search_products("打游戏不卡的耳机", count=3)
         if result:
             for i, item in enumerate(result, 1):
-                print(f"  {i}. {item['title']}  {item['price']}元  相关度={item['相关度']}")
+                print(f"  {i}. {item['title']}  {item['price']}元  相关度={item['relevance']}")
         else:
             print("  没检索到结果")
     else:

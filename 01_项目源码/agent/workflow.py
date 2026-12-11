@@ -74,6 +74,18 @@ def node_understand_intent(status: ChatState) -> Dict[str, Any]:
 
 
 # ==================== 节点 2：规划决策 ====================
+# ==================== 意图 → 工具名映射 ====================
+# ★ 离线模式原先直接把 intent 当工具名传给 execute_tool，
+#   但真实工具名是「查我的订单」「add_to_cart」，对不上就报「未知工具」，
+#   等于离线演示模式下查订单和加购物车两条链路一直是坏的。
+INTENT_TO_TOOL = {
+    "搜索商品": "搜索商品",
+    "查订单": "查我的订单",
+    "查购物车": "查购物车",
+    "加购物车": "add_to_cart",
+}
+
+
 def node_plan_decision(status: ChatState) -> Dict[str, Any]:
     """
     决定下一步：调工具，还是直接回答。
@@ -91,33 +103,65 @@ def node_plan_decision(status: ChatState) -> Dict[str, Any]:
         # 不判断的话会「规划 → 执行 → 又规划 → 又执行」，同一个工具被白白重跑，直到撞步数上限。
         if status["tool_call_count"] > 0:
             return {"is_finished": True, "step_count": new_step_count, "_pending_tools": []}
-        if intent in ("搜索商品", "查订单", "加购物车"):
+        if intent in INTENT_TO_TOOL:
+            offline_params = _offline_build_params(status)
+            # ★ 加购物车必须有商品 ID。规则模式没有上下文记忆，用户只说「第一个」
+            #   又没先搜过商品时拿不到 ID，硬调工具只会得到「商品 0 不存在」这种烂回复，
+            #   不如直接反问一句。
+            if intent == "加购物车" and not offline_params.get("product_id"):
+                return {
+                    "is_finished": True,
+                    "step_count": new_step_count,
+                    "final_reply": "你想把哪个商品加入购物车？告诉我商品编号就行，比如「加商品 3」。",
+                }
             return {
                 "is_finished": False,
                 "step_count": new_step_count,
-                "_pending_tools": [{"tool_name": intent, "params": _offline_build_params(status)}],
+                "_pending_tools": [
+                    {"tool_name": INTENT_TO_TOOL[intent], "params": offline_params}
+                ],
             }
         return {"is_finished": True, "step_count": new_step_count, "_pending_tools": []}
 
     # 在线模式：把历史消息 + 观察结果喂给大模型，让它决定
     messages = [{"role": "system", "content": SYSTEM_PROMPT.format(user_id=status["user_id"])}]
 
+    # ★ 时序必须和真实对话一致：先用户提问，再 assistant 发起工具调用，最后工具返回。
+    #   把用户消息放到所有工具消息之后，等于「先看结果再提问」，模型会误解上下文。
+    messages.append({"role": "user", "content": status["user_message"]})
+
     # 把之前的工具调用和结果拼成对话历史
+    # ★ 必须是 OpenAI 标准格式：assistant.tool_calls + role=tool。
+    #   早前用「我说我调用了工具X / 你说工具返回了Y」这种伪自然语言拼，
+    #   模型看不到结构化的调用痕迹，会误判成「还没调过」，同一个工具反复调：
+    #   实测一个三意图问句连搜了 5 次键盘，耗时 20 秒还答不全。
     for record in status["tool_call_records"]:
+        call_id = record.get("call_id") or f"call_{record['tool_name']}"
         messages.append(
             {
                 "role": "assistant",
-                "content": f"我调用了工具「{record['tool_name']}」",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": call_id,
+                        "type": "function",
+                        "function": {
+                            "name": record["tool_name"],
+                            "arguments": json.dumps(
+                                record.get("params") or {}, ensure_ascii=False
+                            ),
+                        },
+                    }
+                ],
             }
         )
         messages.append(
             {
-                "role": "user",
-                "content": f"工具「{record['tool_name']}」的返回结果：{record['result']}",
+                "role": "tool",
+                "tool_call_id": call_id,
+                "content": record["result"],
             }
         )
-
-    messages.append({"role": "user", "content": status["user_message"]})
 
     try:
         text, tool_call = call_llm(messages, allowed_tools=True)
@@ -127,7 +171,7 @@ def node_plan_decision(status: ChatState) -> Dict[str, Any]:
             "is_finished": False,
             "step_count": new_step_count,
             "error_message": status["error_message"] + f"大模型调用失败：{str(e)[:100]}; ",
-            "_pending_tools": [{"tool_name": status["intent"] if status["intent"] != "闲聊" else "搜索商品",
+            "_pending_tools": [{"tool_name": INTENT_TO_TOOL.get(status["intent"], "搜索商品"),
                           "params": _offline_build_params(status)}],
         }
 
@@ -167,6 +211,10 @@ def _offline_build_params(status: ChatState) -> Dict[str, Any]:
     id_match = re.search(r"(?:商品|id)\s*[:：]?\s*(\d+)", message, re.IGNORECASE)
     if id_match:
         params["product_id"] = int(id_match.group(1))
+    elif re.search(r"第\s*[一1]\s*(?:个|款|件)", message) and status.get("candidate_products"):
+        # 用户说「第一个/第一款」，就取本轮搜到的第一个商品
+        params["product_id"] = status["candidate_products"][0].get("product_id")
+        params["quantity"] = 1
 
     # 关键词：离线规则抠不出干净词时，如果把整句塞进 LIKE 一定搜不到东西
     # （标题里不会出现"有没有便宜的"这种话），所以改成先从卖点词表里挑，挑不到才退回整句。
@@ -209,6 +257,10 @@ def node_execute_tool(status: ChatState) -> Dict[str, Any]:
             new_count += 1
             new_record.append(
                 {
+                    # ★ 保存模型给的 call id，下一轮拼历史时要用它把 assistant.tool_calls
+                    #   和 role=tool 的返回结果配对。缺了 id 就只能伪造成自然语言对话，
+                    #   模型会误以为「这个工具还没调过」，于是重复调用同一个工具。
+                    "call_id": call.get("id") or f"call_{new_count}",
                     "tool_name": tool_name,
                     "params": params,
                     # ★ 不能在这里截断字符串：一旦从中间切断，下游 json.loads 就解析失败，
@@ -263,7 +315,12 @@ def node_generate_reply(status: ChatState) -> Dict[str, Any]:
         messages.append(
             {
                 "role": "user",
-                "content": f"以下是工具返回的真实数据，请据此回答用户：{observation_text}\n\n要求：不超过 100 字，口语化，不要编造数据。",
+                "content": (
+                    f"以下是工具返回的真实数据，请据此回答用户：{observation_text}\n\n"
+                    "要求：不超过 100 字，口语化，不要编造数据。\n"
+                    "特别注意：如果用户问的事情里，有哪一件在上面的工具数据中找不到对应结果，"
+                    "必须明确说「这个我这里没查到」，绝不能凭印象或猜测补一个答案。"
+                ),
             }
         )
 

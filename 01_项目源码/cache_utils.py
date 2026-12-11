@@ -15,6 +15,7 @@
 
 import threading
 import time
+import uuid
 from typing import Any, Dict, Optional, Tuple
 
 from config import REDIS_URL
@@ -132,6 +133,41 @@ def write_value(key: str, value: Any, ttl_seconds: int = 300) -> bool:
     return True
 
 
+def set_if_absent(key: str, ttl_seconds: int = 300) -> Optional[bool]:
+    """仅当键不存在时写入（等价 ``SET key val NX EX ttl``）。
+
+    返回值是三态，调用方必须三种都处理，不能当布尔用：
+    - ``True``  ：本次写入成功，说明「第一次见」
+    - ``False`` ：键已存在，说明「重复了」
+    - ``None``  ：读写后端整体不可用，**判断不了**
+
+    为什么要三态：鉴权的防重放（nonce 去重）依赖这个原语。若把 ``None``
+    当成 ``False``，Redis 一抖动就会把所有正常请求判成重放；若当成 ``True``，
+    就等于静默关掉了防护。两种「猜」都是错的，所以必须让调用方显式决策。
+
+    Redis 不可用时降级到进程内字典——注意此时只在**本进程内**去重，
+    多 worker 之间不共享，属于已知的降级边界（见 04_文档/鉴权与BFF说明.md）。
+    """
+    client = _get_redis()
+    _bump("writes")
+
+    if client is not None:
+        try:
+            # nx=True + ex 保证「判重 + 占位 + 过期」是一步原子操作，
+            # 拆成 get 再 set 会在并发下双双通过，防重放就形同虚设。
+            return bool(client.set(key, b"1", nx=True, ex=ttl_seconds))
+        except Exception as e:
+            print(f"[缓存] Redis 判重写入失败，改走本地：{e}")
+            return None
+
+    with _local_store_lock:
+        entry = _local_store.get(key)
+        if entry and time.time() <= entry[1]:
+            return False
+        _local_store[key] = (True, time.time() + ttl_seconds)
+        return True
+
+
 def read_value(key: str) -> Any:
     """读缓存，不存在或已过期返回 None（同时记录命中/未命中）"""
     client = _get_redis()
@@ -181,33 +217,214 @@ def delete(key: str) -> bool:
 
 
 # ==================== 分布式锁 ====================
+# ★ 为什么锁的值必须是「持有者 token」而不是常量 b"1"：
+#   锁有 TTL。一旦持有者跑得比 TTL 还久（比如扫描任务卡在一条慢 SQL 上），
+#   Redis 会自动释放，另一个 worker 合法地抢到锁；此时原来那个早已过期的
+#   持有者如果直接 DELETE 键，删掉的是**别人**的锁 —— 第三个 worker 立刻也能进，
+#   互斥彻底失效。所以：加锁写入唯一 token，释放 / 续期都用 Lua 比较 token 再操作，
+#   把「读-比较-删除」压成一次原子操作。
+_UNLOCK_SCRIPT = """
+if redis.call('get', KEYS[1]) == ARGV[1] then
+    return redis.call('del', KEYS[1])
+end
+return 0
+"""
+
+_REFRESH_SCRIPT = """
+if redis.call('get', KEYS[1]) == ARGV[1] then
+    return redis.call('expire', KEYS[1], tonumber(ARGV[2]))
+end
+return 0
+"""
+
+#: 锁名 -> 本进程通过 try_lock / try_lock_owned 拿到的 token（供 release_lock 安全释放）
+_local_lock_tokens: Dict[str, str] = {}
+
+#: 是否发生过「Redis 锁操作异常 → 退回进程内锁」。只增不减，给状态接口如实披露用。
+_lock_degraded = False
+
+
+def _acquire_once(lock_name: str, ttl_seconds: int):
+    """不等待、不计统计地抢一次锁。成功返回持有者 token，失败返回 None。
+
+    单独抽出来是为了让 ``try_lock`` 的 3 秒重试窗口不会把每次重试都算成一次
+    「加锁失败」，否则 ``lock_failed`` 统计会被重试放大几十倍，验收时失真。
+    """
+    global _lock_degraded
+    token = uuid.uuid4().hex
+    client = _get_redis()
+
+    if client is not None:
+        try:
+            # SET NX EX 是 Redis 里加锁的原子操作：不存在才写入，同时带上过期时间
+            if client.set(lock_name, token.encode("utf-8"), nx=True, ex=max(int(ttl_seconds), 1)):
+                with _local_store_lock:
+                    _local_lock_tokens[lock_name] = token
+                return token
+            return None
+        except Exception as e:
+            # 命令本身失败（连接断了 / 权限不对）：不再继续重试，退回下面的进程内锁，
+            # 保证业务不至于全面停摆；同时打上降级标记，让状态接口把这件事说出来。
+            _lock_degraded = True
+            print(f"[缓存] Redis 加锁异常，退回进程内锁：{type(e).__name__}: {e}")
+
+    # 降级：进程内字典。只在单进程内有效，跨进程无能为力（下面 lock_state 会说明）
+    with _local_store_lock:
+        holder_expire = _local_locks.get(lock_name)
+        if holder_expire is None or time.time() > holder_expire:
+            _local_locks[lock_name] = time.time() + ttl_seconds
+            _local_lock_tokens[lock_name] = token
+            return token
+    return None
+
+
+def try_lock_owned(lock_name: str, ttl_seconds: int = 10) -> Optional[str]:
+    """抢锁但不等待，成功返回持有者 token（调用方要留着它去释放 / 续期），失败返回 None。
+
+    需要「拿到锁就立刻做决策」的场景用这个（例如定时任务：抢不到就本轮跳过，
+    绝不能在等待窗口里干等，否则 beat 的下一轮又压进来了）。
+    """
+    token = _acquire_once(lock_name, ttl_seconds)
+    _bump("lock_acquired" if token else "lock_failed")
+    return token
+
+
+def refresh_lock(lock_name: str, token: str, ttl_seconds: int = 10) -> bool:
+    """续期（只有 token 匹配才续）。返回 True 表示锁仍归本持有者。
+
+    返回 False 是重要信号：说明本轮的锁已经过期并被别人拿走了，
+    调用方应当停止工作（scan_guard 会据此中止本轮并留下证据）。
+    """
+    if not token:
+        return False
+    client = _get_redis()
+
+    if client is not None:
+        try:
+            # tonumber 之后 expire 需要整数秒，向上取整避免 0 秒直接删键
+            result = client.eval(_REFRESH_SCRIPT, 1, lock_name, token, int(max(ttl_seconds, 1)))
+            return bool(result)
+        except Exception as e:
+            global _lock_degraded
+            _lock_degraded = True
+            print(f"[缓存] Redis 锁续期异常，退回进程内续期：{type(e).__name__}: {e}")
+            with _local_store_lock:
+                if _local_lock_tokens.get(lock_name) != token:
+                    return False
+                _local_locks[lock_name] = time.time() + ttl_seconds
+                return True
+
+    with _local_store_lock:
+        if _local_lock_tokens.get(lock_name) != token:
+            return False
+        _local_locks[lock_name] = time.time() + ttl_seconds
+        return True
+
+
+def release_lock_owned(lock_name: str, token: str) -> bool:
+    """只释放自己持有的锁（token 不匹配就什么都不做）。返回是否真的删掉了。"""
+    if not token:
+        return False
+    client = _get_redis()
+
+    if client is not None:
+        try:
+            deleted = bool(client.eval(_UNLOCK_SCRIPT, 1, lock_name, token))
+            if deleted:
+                with _local_store_lock:
+                    if _local_lock_tokens.get(lock_name) == token:
+                        _local_lock_tokens.pop(lock_name, None)
+            return deleted
+        except Exception as e:
+            global _lock_degraded
+            _lock_degraded = True
+            print(f"[缓存] Redis 释放锁异常，退回进程内释放：{type(e).__name__}: {e}")
+            with _local_store_lock:
+                matched = _local_lock_tokens.get(lock_name) == token
+                if matched:
+                    _local_lock_tokens.pop(lock_name, None)
+                    _local_locks.pop(lock_name, None)
+                return matched
+
+    with _local_store_lock:
+        if _local_lock_tokens.get(lock_name) != token:
+            return False
+        _local_lock_tokens.pop(lock_name, None)
+        _local_locks.pop(lock_name, None)
+        return True
+
+
+def lock_state(lock_name: str) -> Dict[str, Any]:
+    """只读地查一把锁当前的状态（给可观测接口用，不改任何东西）。
+
+    返回 ``backend``（Redis / 降级模式）、``held``、``ttl_seconds``、``scope``、``error``。
+    ``held=None`` 表示**查不到**（Redis 命令异常），绝不冒充 False ——
+    「确认没人持有」和「不知道谁持有」在排障时是两件完全不同的事。
+    """
+    client = _get_redis()
+
+    if client is not None:
+        try:
+            held = bool(client.exists(lock_name))
+            ttl_ms = client.pttl(lock_name)
+            ttl_seconds = (
+                round(ttl_ms / 1000.0, 3)
+                if isinstance(ttl_ms, int) and ttl_ms >= 0
+                else None
+            )
+            return {
+                "backend": _conn_mode,
+                "scope": "shared",  # 跨进程 / 跨机器共享
+                "held": held,
+                "ttl_seconds": ttl_seconds,
+                "degraded": _lock_degraded,
+                "error": None,
+            }
+        except Exception as e:
+            with _local_store_lock:
+                expire = _local_locks.get(lock_name)
+                held_local = expire is not None and time.time() <= expire
+            return {
+                "backend": _conn_mode,
+                "scope": "process",  # 此刻只能看到本进程的锁
+                # ★ 跨进程到底有没有人持锁，这里**查不到**，所以给 None 而不是 False。
+                #   把「不知道」返回成「没人持有」，是排障时最坑的一种谎报。
+                "held": None,
+                "local_held": held_local,
+                "ttl_seconds": None,
+                "degraded": True,
+                "error": f"{type(e).__name__}: {str(e)[:160]}",
+            }
+
+    with _local_store_lock:
+        expire = _local_locks.get(lock_name)
+        held = expire is not None and time.time() <= expire
+        ttl_seconds = round(expire - time.time(), 3) if held else None
+    return {
+        "backend": _conn_mode,
+        "scope": "process",  # 只在当前进程内有效，看不到别的进程
+        "held": held,
+        "ttl_seconds": ttl_seconds,
+        "degraded": True,
+        "error": None,
+    }
+
+
 def try_lock(lock_name: str, ttl_seconds: int = 10, wait_seconds: int = 3) -> bool:
     """
     加锁。成功返回 True，被别处占用返回 False。
     过期秒是兜底：万一程序崩了没释放锁，到期自动释放，不会永久死锁。
     等待秒是重试窗口：在这段时间内每隔 100 毫秒重试一次。
+
+    需要 token 去做「安全释放 / 续期」的场景请用 :func:`try_lock_owned`；
+    本函数保留原签名给下单防连点这类「只要互斥、不需要续期」的调用方用。
     """
-    client = _get_redis()
     deadline = time.time() + wait_seconds
 
     while True:
-        if client is not None:
-            try:
-                # SET NX EX 是 Redis 里加锁的原子操作
-                success = client.set(lock_name, b"1", nx=True, ex=ttl_seconds)
-                if success:
-                    _bump("lock_acquired")
-                    return True
-            except Exception:
-                pass
-        else:
-            with _local_store_lock:
-                holder_expire = _local_locks.get(lock_name)
-                if holder_expire is None or time.time() > holder_expire:
-                    _local_locks[lock_name] = time.time() + ttl_seconds
-                    _bump("lock_acquired")
-                    return True
-
+        if _acquire_once(lock_name, ttl_seconds) is not None:
+            _bump("lock_acquired")
+            return True
         if time.time() >= deadline:
             _bump("lock_failed")
             return False
@@ -215,6 +432,15 @@ def try_lock(lock_name: str, ttl_seconds: int = 10, wait_seconds: int = 3) -> bo
 
 
 def release_lock(lock_name: str) -> None:
+    """释放锁。若本进程记录过这把锁的 token，则只删自己的锁；
+    没有 token 记录（旧调用路径）时退化为直接删除，保持既有行为。"""
+    with _local_store_lock:
+        token = _local_lock_tokens.get(lock_name)
+
+    if token:
+        release_lock_owned(lock_name, token)
+        return
+
     client = _get_redis()
 
     if client is not None:

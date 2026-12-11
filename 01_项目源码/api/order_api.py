@@ -276,33 +276,35 @@ def cancel_order(
         raise HTTPException(status_code=404, detail="订单不存在")
     # 取消会影响库存与资金，归属校验必不可少
     ensure_order_owner(order_record.user_id, signed_user_id)
-    if order_record.status != OrderStatus.PENDING:
-        raise HTTPException(status_code=400, detail=f"当前状态 {order_record.status} 不能取消")
 
-    # 回补库存：同样是原子更新
-    detail_list = db.query(OrderItem).filter(OrderItem.order_id == order_record.id).all()
-    for detail_item in detail_list:
-        db.execute(
-            update(Product)
-            .where(Product.id == detail_item.product_id)
-            .values(stock=Product.stock + detail_item.quantity, version=Product.version + 1)
-        )
-        current = db.query(Product).filter(Product.id == detail_item.product_id).first()
-        db.add(
-            StockLog(
-                product_id=detail_item.product_id,
-                change_qty=detail_item.quantity,
-                stock_before=current.stock - detail_item.quantity,
-                stock_after=current.stock,
-                reason=StockChangeReason.USER_CANCEL_REFUND,
-                related_order_no=order_no,
-            )
-        )
-        cache_utils.delete(f"product:{detail_item.product_id}")
+    # 复用超时取消链路的「原子抢占 + 原位加法回补」：
+    # 旧写法是「先查状态 → 再无条件 UPDATE 回补」，并发下用户连点两次、
+    # 或用户取消与定时扫描撞在同一个订单上，都会把库存回补两遍。
+    from tasks.cancel_timeout_orders import _claim_order, _invalidate_product_cache, _refund_stock
 
-    order_record.status = OrderStatus.CANCELLED
-    order_record.cancel_reason = CancelReason.USER
-    db.commit()
+    order_id = order_record.id
+    try:
+        if not _claim_order(db, order_id, cancel_reason=CancelReason.USER):
+            db.rollback()
+            # 状态码保持 400（与旧实现的「当前状态不能取消」一致），只是改成由数据库
+            # 的条件 UPDATE 判负，不再是先查后改的竞态判断
+            raise HTTPException(status_code=400, detail="订单状态已变化（可能已被取消），请刷新后重试")
+
+        detail_list = db.query(OrderItem).filter(OrderItem.order_id == order_id).all()
+        product_ids = _refund_stock(
+            db,
+            order_no,
+            detail_list,
+            stock_reason=StockChangeReason.USER_CANCEL_REFUND,
+        )
+        db.commit()
+    except HTTPException:
+        raise
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"取消失败：{e}")
+
+    _invalidate_product_cache(product_ids)
     return {"code": 0, "message": "已取消，库存已回补", "data": {"order_no": order_no}}
 
 
