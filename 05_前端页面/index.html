@@ -67,6 +67,19 @@
 
     <!-- ============ 右：购物车 / 订单 / Agent ============ -->
     <aside class="panel side">
+      <!-- 异步任务（超时取消订单）健康度：常驻一行摘要，详情折叠 -->
+      <div class="scanpanel" id="scanPanel">
+        <div class="scanhead">
+          <span class="scantitle">异步任务</span>
+          <span class="scan-badge idle" id="scanBadge">读取中</span>
+          <span class="scanhead-spacer"></span>
+          <button class="ghost tiny" id="btnScanDetail" title="展开锁、状态文件、降级原因等排障信息">详情</button>
+          <button class="ghost tiny" id="btnScanRefresh" title="立即重新读取 /api/scan/status">刷新</button>
+        </div>
+        <div class="scansum" id="scanSummary">正在读取扫描任务状态…</div>
+        <div class="scandetail" id="scanDetail"></div>
+      </div>
+
       <div class="tabs" id="tabs">
         <button class="tab active" data-tab="cart">购物车<span class="badge" id="cartBadge">0</span></button>
         <button class="tab" data-tab="orders">我的订单</button>

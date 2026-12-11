@@ -280,3 +280,56 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 .modal-foot { display: flex; gap: 10px; justify-content: flex-end; }
 
 .muted { color: var(--muted); }
+.small { font-size: 12px; }
+
+/* ---------- 异步任务（超时取消订单）健康度 ---------- */
+.scanpanel {
+  border-bottom: 1px solid var(--line);
+  padding: 10px 14px;
+  background: rgba(30, 35, 45, .55);
+}
+.scanhead { display: flex; align-items: center; gap: 8px; }
+.scantitle { font-size: 12px; color: var(--muted); letter-spacing: .3px; }
+.scanhead-spacer { flex: 1; }
+button.tiny { padding: 3px 9px; font-size: 11px; border-radius: 6px; }
+
+.scan-badge {
+  font-size: 11px; padding: 2px 9px; border-radius: 999px;
+  border: 1px solid var(--line); color: var(--muted);
+  background: var(--panel-2); white-space: nowrap;
+}
+.scan-badge.ok { color: var(--ok); border-color: rgba(47,191,113,.45); }
+.scan-badge.running { color: var(--primary); border-color: rgba(61,125,255,.5); }
+.scan-badge.warn { color: var(--warn); border-color: rgba(232,163,61,.45); }
+.scan-badge.err { color: var(--err); border-color: rgba(224,92,92,.45); }
+.scan-badge.idle { color: var(--muted); }
+
+.scansum { margin-top: 6px; font-size: 12px; color: var(--text); line-height: 1.5; word-break: break-word; }
+.scansum .reasons { color: var(--warn); }
+.scansum.errline { color: var(--err); }
+
+.scandetail { display: none; margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--line); }
+.scandetail.show { display: block; }
+.scandetail .kv { display: flex; justify-content: space-between; gap: 10px; font-size: 12px; padding: 2px 0; }
+.scandetail .kv span:first-child { color: var(--muted); flex: 0 0 auto; }
+.scandetail .kv span:last-child {
+  text-align: right; word-break: break-all;
+  font-family: Consolas, "Microsoft YaHei", monospace; font-size: 11px;
+}
+.scandetail .kv.bad span:last-child { color: var(--err); }
+.scandetail .reasons { margin: 4px 0 0; padding-left: 16px; font-size: 12px; color: var(--warn); }
+.scandetail .reasons li { margin: 2px 0; }
+
+/* ---------- 订单倒计时 / 取消原因 ---------- */
+.cdline {
+  display: flex; justify-content: space-between; align-items: center;
+  gap: 8px; margin-top: 6px; font-size: 12px; color: var(--muted);
+}
+.cd { font-family: Consolas, monospace; font-size: 13px; color: var(--warn); }
+.cd.urgent { color: var(--err); }
+.cd.expired { color: var(--muted); font-family: inherit; font-size: 12px; }
+.cdlabel { color: var(--muted); }
+
+.st.CANCELLED.timeout { color: var(--warn); border-color: rgba(232,163,61,.35); border-style: dashed; }
+.st.CANCELLED.manual { color: var(--muted); }
+.st.UNKNOWN { color: var(--err); border-color: rgba(224,92,92,.45); }
