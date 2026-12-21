@@ -76,11 +76,13 @@ def _read(path):
 # ---------------------------------------------------------------------------
 @pytest.fixture(scope='module')
 def broker():
+    if not os.getenv('TEST_REDIS_URL'):
+        pytest.skip('真实 Worker 需要独立的 TEST_REDIS_URL')
     client = redis.Redis.from_url(REDIS_URL, protocol=2)
     try:
         client.ping()
     except Exception as exc:  # pragma: no cover - 环境缺失路径
-        pytest.skip('Redis 不可用(%s): %s' % (REDIS_URL, exc))
+        pytest.fail('Redis 不可用 ' + type(exc).__name__)
     yield client
     client.close()
 

@@ -93,27 +93,26 @@ def _fallback_status(error_text):
 def scan_task_status(signed_identity: Optional[int] = Depends(auth.get_current_user_id)):
     """扫描任务运行状态：本轮是否在跑、上一轮何时结束、处理/跳过/失败计数、卡死与异常。
 
-    为什么要挂鉴权：这个接口会暴露当前正在扫描的订单号、worker 进程号、
-    主机名、状态文件绝对路径——对匿名调用方来说这是免费的侦察情报
-    （内网拓扑 + 业务单号），比购物车里的数据更敏感。
-    只需要「已通过身份校验」即可查看，不区分是谁：它属于运维观测面，
-    不是某个用户的数据。
-
-    鉴权关闭时依赖返回 ``None``，行为与改造前完全一致。
+    仅返回进度与降级摘要，隐藏机器、路径和订单信息。
     """
     try:
         status = collect_scan_status()
     except Exception as e:
-        # 这里必须留堆栈：接口「不抛 500」不等于「不留证据」
-        logger.exception("扫描状态读取失败：%s", e)
-        return {
-            "code": 0,
-            "message": "degraded",
-            "data": _fallback_status("%s: %s" % (type(e).__name__, str(e)[:200])),
-        }
+        logger.error("扫描状态读取失败 error=%s", type(e).__name__)
+        return {"code": 0, "message": "degraded", "data": _fallback_status(type(e).__name__)}
 
-    return {
-        "code": 0,
-        "message": "degraded" if status.get("degraded") else "ok",
-        "data": status,
-    }
+    status = dict(status)
+    for key in ("run_id", "task_id", "current_order_no", "pid", "hostname", "lock_name"):
+        status[key] = None
+    if status.get("last_error"):
+        status["last_error"] = "扫描异常，请查看服务端记录"
+    for section in ("lock", "state_file", "evidence"):
+        values = dict(status.get(section) or {})
+        for key in ("path", "name", "last_event", "token", "owner", "last_line"):
+            if key in values:
+                values[key] = None
+        if values.get("error"):
+            values["error"] = "状态读取异常"
+        status[section] = values
+    status["degraded_reasons"] = [str(r).split(":", 1)[0] for r in status.get("degraded_reasons") or []]
+    return {"code": 0, "message": "degraded" if status.get("degraded") else "ok", "data": status}

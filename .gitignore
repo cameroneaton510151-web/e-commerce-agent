@@ -89,3 +89,8 @@ desktop.ini
 # ---------- 服务化运行时产物（pid / 守护日志） ----------
 服务化/*.pid
 logs/**/*.log
+.demo/
+.venv/
+.env.*
+!.env.example
+03_数据/*.json

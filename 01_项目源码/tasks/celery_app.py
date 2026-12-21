@@ -27,7 +27,7 @@ from celery.schedules import crontab
 # 本机 Redis 是 5.0.14.1，不打补丁 worker 启动阶段直接
 # ResponseError: @user_script:5: ERR syntax error 退出。
 # 补丁把该脚本换成 5.0~7.x 通用的等价实现，细节见 04_文档\Celery二开说明.md。
-import celery.contrib.redis_lua_compat  # noqa: F401,E402
+import celery_patch.redis_lua_compat  # noqa: F401,E402
 
 import config as _config
 from config import REDIS_URL
@@ -47,6 +47,7 @@ celery_app.conf.update(
     result_serializer="json",
     accept_content=["json"],
     timezone="Asia/Shanghai",
+    beat_max_loop_interval=30,
     enable_utc=False,
     # 结果保留 1 小时就够了，省内存
     result_expires=3600,
@@ -81,7 +82,7 @@ celery_app.conf.update(
 # ---------- Beat 调度器：Celery 源码级二开 ----------
 # 官方 PersistentScheduler 把调度表写在本地 shelve 文件里，进程外改不了，
 # 想临时停一个周期任务或者改 cron 只能改代码再重启 beat。
-# 这里改用本项目对 celery/contrib 的定制实现 RedisScheduler：
+# 这里改用本项目对 celery_patch 的定制实现 RedisScheduler：
 #   调度表存 Redis，任务定义带版本号，beat 每次 tick 前比对版本，
 #   外部增删改后下一个 tick 内生效，**不需要重启 beat**。
 # 想退回官方行为时，设置环境变量：

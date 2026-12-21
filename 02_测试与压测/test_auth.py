@@ -19,6 +19,7 @@
 import hmac
 import hashlib
 import os
+import secrets
 import random
 import uuid
 import sys
@@ -39,7 +40,7 @@ import auth  # noqa: E402
 import config  # noqa: E402
 
 
-SECRET = "unit-test-secret"
+SECRET = secrets.token_hex(32)
 
 
 @pytest.fixture

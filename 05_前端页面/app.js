@@ -30,7 +30,6 @@ const state = {
   // 弹层正在展示的那张订单（含 expire_time）：页面切回前台时据此恢复弹层倒计时
   lastOrder: null,
   // 本页面内被用户主动取消过的订单号：仅用来区分「人工取消 / 超时自动取消」
-  manualCancelled: new Set(),
 };
 
 const $ = (id) => document.getElementById(id);
@@ -57,13 +56,18 @@ const clock = {
 };
 
 /* 后端 datetime 无时区，序列化后形如 2026-12-10T12:34:56（毫秒可有可无）。
- * 无时区的 ISO 按规范被 JS 当作本地时间解析，正好与后端 datetime.now() 同语义；
+ * 无时区 ISO 使用响应头中的服务端偏移。
  * 带 Z / ±hh:mm 的也一并支持。解析失败返回 null，不伪造时间。 */
+let serverTimezone = '';
+let userEpoch = 0;
+let switching = false;
+let cartVersion = 0, ordersVersion = 0;
+
 function parseServerTime(value) {
   if (!value) return null;
   let s = String(value).trim();
-  if (!s) return null;
   if (s.includes(' ') && !s.includes('T')) s = s.replace(' ', 'T');
+  if (serverTimezone && /T\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(s)) s += serverTimezone;
   const ms = Date.parse(s);
   return isNaN(ms) ? null : ms;
 }
@@ -88,22 +92,9 @@ function fmtServerClock(value) {
     + `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
 }
 
-/* ---------------- 订单状态中文化 ----------------
- * 后端 status 取值见 constants.OrderStatus：pending / paid / cancelled / completed。
- * 订单接口不返回 cancel_reason，所以取消原因按时间关系推断（后端超时任务只处理
- * expire_time 已过的 pending 单，因此未到截止时间就被取消的必然是人工取消）；
- * 本页面内用户亲手点过取消的订单，直接按「本人取消」展示，不靠推断。
- */
-const ORDER_STATUS_TEXT = {
-  pending: '待支付',
-  paid: '已支付',
-  cancelled: '已取消',
-  completed: '已完成',
-};
-
+/* 取消原因以服务端记录为准。 */
 function orderStatusInfo(order) {
   const raw = String((order && order.status) || '').toLowerCase();
-  const expireMs = parseServerTime(order && order.expire_time);
 
   if (raw === 'pending') {
     return { key: 'pending', text: '待支付', cls: 'PENDING', reason: '' };
@@ -115,22 +106,11 @@ function orderStatusInfo(order) {
     return { key: 'completed', text: '已完成', cls: 'PAID', reason: '' };
   }
   if (raw === 'cancelled') {
-    if (state.manualCancelled.has(order.order_no)) {
-      return {
-        key: 'cancelled', text: '已取消（本人）', cls: 'CANCELLED manual',
-        reason: '本人在支付截止前主动取消，库存已回补',
-      };
-    }
-    if (expireMs != null && clock.now() >= expireMs) {
-      return {
-        key: 'cancelled', text: '已取消（超时）', cls: 'CANCELLED timeout',
-        reason: '超过支付截止时间未支付，由异步任务自动取消并回补库存',
-      };
-    }
-    return {
-      key: 'cancelled', text: '已取消（人工）', cls: 'CANCELLED manual',
-      reason: '未到支付截止时间即被取消，属后台人工取消',
-    };
+    const reason = order.cancel_reason;
+    const who = { user_cancelled: '本人', timeout_unpaid: '超时', manual_by_admin: '后台' }[reason];
+    return { key: 'cancelled', text: who ? '已取消（' + who + '）' : '已取消',
+      cls: reason === 'timeout_unpaid' ? 'CANCELLED timeout' : 'CANCELLED manual',
+      reason: who ? '订单已取消，库存已回补' : '' };
   }
   if (raw === 'timeout') {
     return {
@@ -143,23 +123,6 @@ function orderStatusInfo(order) {
     text: raw ? raw.toUpperCase() : '未知',
     reason: raw ? '后端返回了本页面未识别的状态枚举，原值见左侧' : '后端未返回状态字段',
   };
-}
-
-/* 本页面内主动取消的订单号，存 sessionStorage：刷新后仍能正确区分人工取消 */
-const MANUAL_CANCEL_KEY = 'ecom.manualCancelled';
-
-function loadManualCancelled() {
-  try {
-    const arr = JSON.parse(sessionStorage.getItem(MANUAL_CANCEL_KEY) || '[]');
-    if (Array.isArray(arr)) arr.forEach((no) => state.manualCancelled.add(String(no)));
-  } catch (e) { /* 隐私模式下 sessionStorage 可能不可用，退化为内存记录 */ }
-}
-
-function markManualCancelled(orderNo) {
-  state.manualCancelled.add(String(orderNo));
-  try {
-    sessionStorage.setItem(MANUAL_CANCEL_KEY, JSON.stringify(Array.from(state.manualCancelled)));
-  } catch (e) { /* 同上，不影响主流程 */ }
 }
 
 /* ---------------- 鉴权会话（BFF-lite 的浏览器侧） ----------------
@@ -244,7 +207,10 @@ async function authBootstrap() {
   if (!auth.enabled) return;
 
   const select = $('userSelect');
-  const wanted = Number((select && select.value) || state.userId) || state.userId;
+  if (Array.from(select.options).some(opt => Number(opt.value) === auth.cookieUserId)) {
+    select.value = String(auth.cookieUserId);
+  }
+  const wanted = Number(select.value) || state.userId;
   state.userId = wanted;
   try {
     await authEnsure(wanted);
@@ -256,6 +222,7 @@ async function authBootstrap() {
 
 /* ---------------- 通用请求封装 ---------------- */
 async function api(path, options = {}, retried = false) {
+  const requestEpoch = userEpoch;
   const t0 = performance.now();
   const resp = await fetch(path, {
     // 身份靠 HttpOnly Cookie 带过去；没有这行，开启鉴权后所有接口都是 401
@@ -266,6 +233,7 @@ async function api(path, options = {}, retried = false) {
   const ms = Math.round(performance.now() - t0);
   // 响应头 Date 是服务器出响应的时间：秒级精度，仅作为时间基准的兜底来源
   try {
+    serverTimezone = resp.headers.get('X-Server-Utc-Offset') || serverTimezone;
     const dateHeader = resp.headers.get('date');
     const serverMs = dateHeader ? Date.parse(dateHeader) : NaN;
     if (isFinite(serverMs)) clock.apply(serverMs, Date.now() - ms / 2, 'http-date', 1);
@@ -280,7 +248,7 @@ async function api(path, options = {}, retried = false) {
   if (!resp.ok) {
     // 401 只重试一次：多半是 Cookie 过期或身份被切走了，补一次登录即可恢复。
     // 重试再失败就如实报错，绝不无限重试掩盖问题。
-    if (resp.status === 401 && !retried && auth.enabled && !path.startsWith('/api/auth/')) {
+    if (requestEpoch === userEpoch && !switching && resp.status === 401 && !retried && auth.enabled && !path.startsWith('/api/auth/')) {
       try {
         auth.cookieUserId = null;          // 强制走一次真实登录，不信任本地缓存
         await authEnsure(state.userId);
@@ -692,6 +660,7 @@ async function loadProducts() {
       grid.innerHTML = '<p class="muted">没有符合条件的商品</p>';
     } else {
       grid.innerHTML = items.map(renderCard).join('');
+      updateOrderButtons();
       grid.querySelectorAll('[data-act]').forEach((btn) => {
         btn.addEventListener('click', () => {
           const id = Number(btn.dataset.id);
@@ -709,13 +678,40 @@ async function loadProducts() {
   }
 }
 
+/* 商品图：后端不返回图片字段，按商品 id 映射到 assets/products 下的本地商品插画（PNG）；
+   未命中映射或图片加载失败时自动回退为品牌/类目首字占位，不出现破图。 */
+const PRODUCT_MEDIA_BASE = './assets/products/';
+const PRODUCT_MEDIA = {
+  1: 'tws', 2: 'tws', 3: 'game', 4: 'wired', 5: 'sport',
+  6: 'headphone', 7: 'tws', 8: 'headphone', 9: 'sleep', 10: 'tws',
+  11: 'flag', 12: 'flag', 13: 'flag', 14: 'flag', 15: 'compact',
+  16: 'flag', 17: 'fold', 18: 'flag', 19: 'flag', 20: 'phone-game',
+  21: 'mech', 22: 'quiet', 23: 'custom', 24: 'film', 25: 'mech',
+  26: 'ergo', 27: 'film', 28: 'num', 29: 'mech', 30: 'retro',
+  31: 'office', 32: 'office', 33: 'ultrawide', 34: 'office', 35: 'mon-game',
+  36: 'portable', 37: 'ink', 38: 'ultrawide',
+  39: 'mouse-light', 40: 'mouse-ergo', 41: 'mouse-office', 42: 'mouse-office',
+  43: 'mouse-office', 44: 'mouse-light',
+  45: 'spk-smart', 46: 'spk-portable', 47: 'spk-shelf', 48: 'spk-smart', 49: 'spk-bar',
+  50: 'pad', 51: 'pad', 52: 'pad', 53: 'pad',
+  54: 'watch', 55: 'band', 56: 'watch',
+};
+
 function renderCard(p) {
   const low = p.stock <= 20 ? 'stock-low' : '';
+  const brand = p.brand || p.category || '—';
+  const initial = String(brand).trim().slice(0, 1).toUpperCase() || '—';
+  // 首字占位常驻底层，商品插画加载成功后覆盖其上；加载失败则移除 img 露出首字
+  const shape = PRODUCT_MEDIA[p.id];
+  const thumb = shape
+    ? `<span>${esc(initial)}</span><img class="thumb-img" src="${PRODUCT_MEDIA_BASE}${shape}.png" alt="" loading="lazy" decoding="async" onerror="this.remove()">`
+    : `<span>${esc(initial)}</span>`;
   return `
     <article class="card">
+      <div class="thumb" aria-hidden="true">${thumb}</div>
       <h3>${esc(p.title)}</h3>
       <div class="meta">
-        <span class="brandtag">${esc(p.brand || p.category || '—')}</span>
+        <span class="brandtag">${esc(brand)}</span>
         <span class="${low}">库存 ${p.stock}</span>
       </div>
       <div class="price">${money(p.price)}</div>
@@ -728,9 +724,13 @@ function renderCard(p) {
 
 /* ---------------- 购物车 ---------------- */
 async function loadCart() {
+  if (switching) return;
+  const epoch = userEpoch;
+  const seq = ++cartVersion;
   const box = $('cartList');
   try {
     const res = await api(`/api/cart?user_id=${state.userId}`);
+    if (epoch !== userEpoch || seq !== cartVersion) return;
     const details = res.details || [];
     $('cartBadge').textContent = details.length;
     $('cartTotal').textContent = money(res.total_amount);
@@ -754,11 +754,13 @@ async function loadCart() {
       btn.addEventListener('click', () => removeFromCart(Number(btn.dataset.pid)));
     });
   } catch (e) {
+    if (epoch !== userEpoch || seq !== cartVersion) return;
     box.innerHTML = `<p class="muted">购物车加载失败：${esc(e.message)}</p>`;
   }
 }
 
 async function addToCart(productId) {
+  if (switching) return;
   try {
     await api('/api/cart/add', {
       method: 'POST',
@@ -772,6 +774,7 @@ async function addToCart(productId) {
 }
 
 async function removeFromCart(productId) {
+  if (switching) return;
   try {
     await api(`/api/cart/${productId}?user_id=${state.userId}`, { method: 'DELETE' });
     toast('已移除', 'ok');
@@ -782,24 +785,66 @@ async function removeFromCart(productId) {
 }
 
 /* ---------------- 下单 / 支付 / 取消 ---------------- */
+const pendingOrders = new Map();
+const sendingOrders = new Set();
+
+function orderKey(productId, quantity) {
+  return ['shop.pending', state.userId, productId, quantity].join('.');
+}
+
+function pendingId(key) {
+  try { return sessionStorage.getItem(key) || pendingOrders.get(key); }
+  catch (_) { return pendingOrders.get(key); }
+}
+
+function rememberOrder(key, id) {
+  if (id) pendingOrders.set(key, id);
+  else pendingOrders.delete(key);
+  try {
+    if (id) sessionStorage.setItem(key, id);
+    else sessionStorage.removeItem(key);
+  } catch (_) { /* 禁用存储时仍保留当前页面内的重试能力。 */ }
+}
+
+function updateOrderButtons() {
+  document.querySelectorAll('[data-act="order"]').forEach((btn) => {
+    const key = orderKey(btn.dataset.id, 1);
+    const busy = sendingOrders.has(key);
+    btn.disabled = busy || switching;
+    btn.textContent = busy ? '提交中…' : pendingId(key) ? '重试确认' : '立即下单';
+  });
+}
+
 async function createOrder(productId, quantity) {
+  const key = orderKey(productId, quantity);
+  if (sendingOrders.has(key) || switching) return;
+  const epoch = userEpoch;
+  const id = pendingId(key) || uuid();
+  sendingOrders.add(key);
+  rememberOrder(key, id);
+  updateOrderButtons();
   try {
     const res = await api('/api/orders', {
       method: 'POST',
-      body: JSON.stringify({
-        user_id: state.userId,
-        product_id: productId,
-        quantity: quantity,
-        request_id: uuid(),
-      }),
+      body: JSON.stringify({ user_id: state.userId, product_id: productId, quantity, request_id: id }),
     });
+    if (!res || !res.order_no) throw new Error('响应不完整');
+    rememberOrder(key, null);
+    if (epoch !== userEpoch) return;
     state.lastOrderNo = res.order_no;
     state.lastOrder = res;
     showOrderModal(res);
     loadProducts();
     loadOrders();
   } catch (e) {
-    toast('下单失败：' + e.message, 'err');
+    if ([400, 404, 422].includes(e.status)) rememberOrder(key, null);
+    if (epoch === userEpoch) {
+      const reason = pendingId(key) ? '结果待确认，请点「重试确认」查询原订单。' : '下单失败。';
+      toast(reason + e.message, 'err');
+    }
+  } finally {
+    sendingOrders.delete(key);
+    updateOrderButtons();
   }
 }
 
@@ -815,9 +860,11 @@ function showOrderModal(order) {
       <span class="cdlabel">剩余支付时间</span>
       <span class="cd" id="modalCd">--:--</span>
     </div>
-    <p class="muted small" style="margin:6px 0 0">超过支付截止时间未支付，会被异步任务自动取消并回补库存；倒计时以服务器返回的截止时间为准。</p>`;
+    <p class="muted small" style="margin:6px 0 0">支付以服务端状态为准。未启动定时任务时，请手动取消未支付订单。</p>`;
   $('modal').classList.add('show');
-  modalCountdown.start(order);
+  $('modalPay').disabled = info.key !== 'pending';
+  if (info.key === 'pending') modalCountdown.start(order);
+  else $('modalCd').textContent = info.text;
 }
 
 /* 弹层内的倒计时：只服务当前这一单，弹层关闭 / 支付完成 / 再次下单时都要停掉，
@@ -862,6 +909,7 @@ const modalCountdown = {
 };
 
 async function payOrder(orderNo) {
+  if (switching) return;
   try {
     const res = await api(`/api/orders/${orderNo}/pay`, { method: 'POST' });
     toast((res && res.message) || '支付成功', 'ok');
@@ -875,9 +923,9 @@ async function payOrder(orderNo) {
 }
 
 async function cancelOrder(orderNo) {
+  if (switching) return;
   try {
     const res = await api(`/api/orders/${orderNo}/cancel`, { method: 'POST' });
-    markManualCancelled(orderNo);   // 本人点的取消：刷新后仍标成「人工取消」，不靠时间推断
     toast((res && res.message) || '已取消', 'ok');
     loadOrders();
     loadProducts();
@@ -1034,9 +1082,13 @@ function renderOrderRow(o) {
 
 /* ---------------- 订单列表 ---------------- */
 async function loadOrders() {
+  if (switching) return;
+  const epoch = userEpoch;
+  const seq = ++ordersVersion;
   const box = $('orderList');
   try {
     const rows = await api(`/api/orders?user_id=${state.userId}&page=1&page_size=20`);
+    if (epoch !== userEpoch || seq !== ordersVersion) return;
     if (!rows || !rows.length) {
       box.innerHTML = '<p class="muted">还没有订单</p>';
       countdown.bind([]);
@@ -1051,6 +1103,7 @@ async function loadOrders() {
     );
     countdown.bind(rows);
   } catch (e) {
+    if (epoch !== userEpoch || seq !== ordersVersion) return;
     box.innerHTML = `<p class="muted">订单加载失败：${esc(e.message)}</p>`;
     countdown.bind([]);
   }
@@ -1073,6 +1126,8 @@ function appendMsg(text, who, trace) {
 }
 
 async function sendChat(text) {
+  if (switching) return;
+  const epoch = userEpoch;
   const msg = (text || '').trim();
   if (!msg) return;
   appendMsg(msg, 'me');
@@ -1085,6 +1140,7 @@ async function sendChat(text) {
       method: 'POST',
       body: JSON.stringify({ user_id: state.userId, message: msg }),
     });
+    if (epoch !== userEpoch) return;
     const trace = [
       res.intent ? `意图：${res.intent}` : '',
       res.call_tool && res.call_tool.length ? `工具：${res.call_tool.join(' / ')}` : '',
@@ -1096,6 +1152,7 @@ async function sendChat(text) {
       loadCart(); loadOrders(); loadProducts();
     }
   } catch (e) {
+    if (epoch !== userEpoch) return;
     appendMsg('出错了：' + e.message, 'bot');
   } finally {
     btn.disabled = false;
@@ -1143,14 +1200,35 @@ function bindEvents() {
   });
 
   $('userSelect').addEventListener('change', async () => {
-    state.userId = Number($('userSelect').value);
-    state.manualCancelled.clear();   // 换了用户，人工取消记录不再适用
+    const select = $('userSelect');
+    const wanted = Number(select.value);
+    const previous = state.userId;
+    switching = true;
+    select.disabled = true;
+    ++userEpoch;
+    updateOrderButtons();
     countdown.stop();
-    // 换人 = 换登录态：先把这个身份的会话拿到，再发业务请求，否则全是 401
+    modalCountdown.stop();
+    $('modal').classList.remove('show');
+    state.lastOrder = null;
+    state.lastOrderNo = null;
+    for (const name of ['chatInput', 'chatLog', 'orderList', 'cartList']) {
+      const el = $(name);
+      el.replaceChildren();
+      if (name === 'chatInput') el.value = '';
+    }
+    $('cartBadge').textContent = '0';
+    $('cartTotal').textContent = money(0);
     try {
-      await authEnsure(state.userId);
+      await authEnsure(wanted);
+      state.userId = wanted;
     } catch (e) {
+      select.value = String(previous);
       toast('切换身份失败：' + e.message);
+    } finally {
+      switching = false;
+      select.disabled = false;
+      updateOrderButtons();
     }
     loadCart();
     loadOrders();
@@ -1244,9 +1322,10 @@ window.addEventListener('pagehide', stopBackgroundWork);
 
 (async function init() {
   bindEvents();
-  loadManualCancelled();   // 先读人工取消记录，首屏订单才能正确区分「本人取消 / 超时取消」
   // 先拿到身份再加载数据：鉴权开启时，任何业务请求都必须带着已建立的会话
+  $('userSelect').disabled = true;
   await authBootstrap();
+  $('userSelect').disabled = false;
   loadHealth();
   loadCategories();
   loadProducts();

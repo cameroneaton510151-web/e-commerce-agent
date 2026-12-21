@@ -139,6 +139,9 @@ def _launch_probes(mode, count, state_dir, lock_name, hold):
 
 @pytest.fixture(scope="module", autouse=True)
 def _require_redis():
+    import os
+    if not os.getenv("TEST_REDIS_URL"):
+        pytest.skip("多进程互斥需要独占的本机 Redis")
     """跨进程互斥只在 Redis 后端成立：降级模式下这些用例没有意义，直接报错说清楚。"""
     mode = cache_utils.current_cache_mode()
     if mode != "Redis":
@@ -610,7 +613,8 @@ class TestScanStatusReader:
         # 「不知道谁持有」必须表达成 None，不能冒充 False（没人持有）
         assert status["lock"]["held"] is None
         assert status["lock"]["degraded"] is True
-        assert "connection reset" in status["lock"]["error"]
+        assert status["lock"]["error"] == "RuntimeError"
+        assert "connection reset" not in str(status)
         assert any(
             reason.startswith("lock_error:") for reason in status["degraded_reasons"]
         ), status["degraded_reasons"]
@@ -713,7 +717,8 @@ class TestScanStatusApi:
         assert any(
             reason.startswith("status_collection_failed:") for reason in reasons
         ), reasons
-        assert "磁盘只读" in body["data"]["error"]
+        assert "磁盘只读" not in str(body)
+        assert body["data"]["error"] in ("OSError", "RuntimeError", "PermissionError")
 
     def test_health_endpoint_carries_scan_summary(self, client):
         response = client.get("/health")

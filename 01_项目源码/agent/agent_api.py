@@ -11,6 +11,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException
 
 from auth import get_current_user_id, resolve_user_id
+import logging
 from config import AGENT_MAX_TOOL_CALLS, AGENT_MAX_STEPS, has_api_key
 from schemas import ChatRequest, ChatResponse
 from agent.workflow import run_chat
@@ -32,7 +33,8 @@ def chat(
     try:
         result = run_chat(request.user_id, request.message)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"导购助手执行出错：{str(e)[:200]}")
+        logging.getLogger(__name__).error("导购流程异常 error=%s", type(e).__name__)
+        raise HTTPException(500, "导购助手暂不可用，请稍后再试") from None
 
     return ChatResponse(**result)
 
@@ -46,6 +48,6 @@ def check_status():
             "run_mode": "online" if has_api_key else "offline_demo",
             "max_reasoning_steps": AGENT_MAX_STEPS,
             "max_tool_calls": AGENT_MAX_TOOL_CALLS,
-            "available_tools": ["搜索商品", "查商品详情", "查我的订单", "加入购物车"],
+            "available_tools": ["搜索商品", "查商品详情", "查我的订单", "查购物车", "add_to_cart"],
         },
     }

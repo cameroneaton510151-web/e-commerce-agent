@@ -1,57 +1,48 @@
-# -*- coding: utf-8 -*-
-"""
-商品知识库 RAG —— 检索模块
-============================
-解决的场景：用户说"我想要一个打游戏不卡、戴着耳朵不疼的耳机"，
-关键词搜索匹配不上"低延迟""人体工学"这种描述，这时候需要语义检索。
-
-检索方案（混合检索，不是单一向量）：
-第一步 结构化过滤：先用类目、价格区间把候选集缩小（SQL 索引，快）
-第二步 文本向量召回：对剩下的候选算 TF-IDF 向量，按余弦相似度排序
-第三步 融合排序：相似度 = 0.7 * 文本相似度 + 0.3 * 销量/库存归一化分
-
-为什么不用 BGE 这类向量模型（面试可能问，要讲清楚）：
-- 这台机器 8GB 内存，跑 bge-small-zh 要占 100MB 以上，加上 MySQL 和 Python 进程扛不住
-- sentence-transformers 依赖 PyTorch，光是装包就 2GB，还会拖慢启动
-- TF-IDF 是稀疏向量检索，对本项目这种"商品标题+卖点"的短文本场景，效果够用且零内存开销
-- 代码里把「向量化」抽象成了单独一层，想换 BGE 只要改 构建索引 那个函数，不用动检索逻辑
-
-★ 这是权衡后的选择，不是偷懒。面试被问到要这么答。
-"""
-
-import pickle
-from pathlib import Path
+"""按类目及价格过滤，按 TF-IDF 相似度和库存启发分排序。"""
+import json
+import logging
+import threading
 from typing import Any, Dict, List, Optional
 
-from config import PROJECT_ROOT
+from config import RAG_INDEX_PATH as index_file
+from rag.index_builder import vectorize
 
-# 索引文件存放在 03_数据 目录
-index_file = PROJECT_ROOT / "03_数据" / "商品检索索引.pkl"
-
-_index_cache = None  # 进程内缓存，避免每次检索都读盘
+logger = logging.getLogger(__name__)
+_index_cache = None
+_index_lock = threading.Lock()
 
 
 def load_index():
-    """加载索引。第一次调用读盘，之后走内存缓存"""
     global _index_cache
-    if _index_cache is not None:
-        return _index_cache
-
-    if not index_file.exists():
-        return None
-
-    try:
-        with open(index_file, "rb") as f:
-            _index_cache = pickle.load(f)
-        return _index_cache
-    except Exception as e:
-        print(f"[RAG] 索引加载失败：{e}")
-        return None
+    with _index_lock:
+        if _index_cache is not None:
+            return _index_cache
+        try:
+            if not index_file.is_file():
+                return None
+            snapshot = json.loads(index_file.read_text(encoding="utf-8"))
+            docs, items = snapshot["documents"], snapshot["Product"]
+            if (snapshot.get("format") != 1 or not isinstance(docs, list)
+                    or not isinstance(items, list) or not docs or len(docs) != len(items)
+                    or not all(isinstance(doc, str) for doc in docs)
+                    or not all(isinstance(item, dict) and type(item.get("product_id")) is int
+                               and 0 < item["product_id"] <= 2**63 - 1
+                               and isinstance(item.get("price"), (int, float))
+                               and isinstance(item.get("stock"), int)
+                               and "category" in item for item in items)):
+                raise ValueError("商品索引格式不匹配")
+            vectorizer, matrix = vectorize(docs)
+            _index_cache = {"vectorizer": vectorizer, "matrix": matrix, "Product": items}
+            return _index_cache
+        except Exception as exc:
+            logger.warning("索引不可用，回退关键词搜索 error=%s", type(exc).__name__)
+            return None
 
 
 def clear_index_cache():
     global _index_cache
-    _index_cache = None
+    with _index_lock:
+        _index_cache = None
 
 
 def search_products(
@@ -121,5 +112,5 @@ def search_products(
         return result
 
     except Exception as e:
-        print(f"[RAG] 检索异常：{e}")
+        logger.warning("检索异常 error=%s", type(e).__name__)
         return []

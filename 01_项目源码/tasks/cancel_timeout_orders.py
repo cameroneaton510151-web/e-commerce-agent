@@ -42,8 +42,12 @@
 
 from datetime import datetime
 
-from celery.contrib.traced_task import TracedTask
-from sqlalchemy import select, update
+from celery_patch.traced_task import TracedTask
+from services.orders import (
+    claim_order as _claim_order,
+    refund_stock as _refund_stock,
+    invalidate_product_cache as _invalidate_product_cache,
+)
 
 from constants import CancelReason, OrderStatus, StockChangeReason
 from tasks.celery_app import celery_app
@@ -80,88 +84,12 @@ def _pending_query(session, now, limit=SCAN_BATCH_SIZE):
         session.query(Order)
         .filter(Order.status == OrderStatus.PENDING)
         .filter(Order.expire_time < now)
-        .order_by(Order.expire_time)
+        .order_by(Order.expire_time, Order.id)
         .limit(limit)
     )
     if _supports_skip_locked(session):
         query = query.with_for_update(skip_locked=True)
     return query
-
-
-def _claim_order(session, order_id, cancel_reason=CancelReason.TIMEOUT):
-    """把订单从「待支付」原子改成「已取消」，抢到返回 True。
-
-    这一步是防重复回补库存的关键：条件里必须带 status=='pending'。
-    - 进程 A 先执行 → rowcount=1，A 继续回补库存；
-    - 进程 B 后执行 → WHERE 不匹配（status 已是 cancelled）→ rowcount=0，B 跳过。
-    整段和回补库存在同一个事务里，commit 一起生效、rollback 一起撤销。
-
-    ``cancel_reason`` 默认是超时未支付；后台人工取消走同一个函数，只换原因，
-    这样「扫描任务」和「手动取消任务」抢同一单时也只有一个能把状态改掉。
-    """
-    from models import Order
-
-    result = session.execute(
-        update(Order)
-        .where(Order.id == order_id, Order.status == OrderStatus.PENDING)
-        .values(status=OrderStatus.CANCELLED, cancel_reason=cancel_reason)
-        .execution_options(synchronize_session=False)
-    )
-    return result.rowcount == 1
-
-
-def _refund_stock(session, order_no, detail_list, stock_reason=StockChangeReason.TIMEOUT_CANCEL_REFUND):
-    """按订单明细回补库存并写库存流水，返回受影响的商品 id 列表。
-
-    库存用 ``stock = stock + qty`` 的原位加法，不用「先查后写」，
-    避免并发下的丢失更新（两个人同时读到 100，都写回 105）。
-
-    ``stock_reason`` 决定库存流水的原因：超时取消记 timeout_cancel_refund，
-    后台人工取消记 manual_adjust，方便对账时区分是谁把货还回来的。
-    """
-    from models import Product, StockLog
-
-    product_ids = []
-    for detail_item in detail_list:
-        product_id = detail_item.product_id
-        quantity = detail_item.quantity
-        session.execute(
-            update(Product)
-            .where(Product.id == product_id)
-            .values(stock=Product.stock + quantity, version=Product.version + 1)
-            .execution_options(synchronize_session=False)
-        )
-        # 只查列不查对象：session 里可能缓着旧对象，查列拿到的一定是加完后的值
-        row = session.execute(
-            select(Product.stock).where(Product.id == product_id)
-        ).first()
-        if row is None:
-            # 商品被删了：抛出异常让整单回滚，别留下「订单已取消、库存没回补」的烂账
-            raise ValueError("商品 %s 已不存在，订单 %s 无法回补库存" % (product_id, order_no))
-        stock_after = int(row[0])
-        session.add(
-            StockLog(
-                product_id=product_id,
-                change_qty=quantity,
-                stock_before=stock_after - quantity,
-                stock_after=stock_after,
-                reason=stock_reason,
-                related_order_no=order_no,
-            )
-        )
-        product_ids.append(product_id)
-    return product_ids
-
-
-def _invalidate_product_cache(product_ids):
-    """商品缓存失效，不然前端还显示旧库存。缓存不可用时不能影响业务。"""
-    try:
-        import cache_utils
-
-        for product_id in product_ids:
-            cache_utils.delete("product:%s" % (product_id,))
-    except Exception:  # pragma: no cover - 缓存是加速项，挂了也要能取消订单
-        pass
 
 
 @celery_app.task(base=TracedTask, name="tasks.scan_timeout_orders", bind=True, max_retries=2)
@@ -232,7 +160,7 @@ def scan_timeout_orders(self):
                 if not _claim_order(session, order_id):
                     session.rollback()
                     skipped_count += 1
-                    print(f"[超时取消] 订单 {order_no} 已被其他进程处理，跳过")
+                    print("[超时取消] 订单已被其他进程处理，跳过")
                     guard.heartbeat(
                         stage="skipped", order_no=order_no,
                         processed=processed_count, error_count=error_count,
@@ -254,7 +182,7 @@ def scan_timeout_orders(self):
                 _invalidate_product_cache(product_ids)
 
                 processed_count += 1
-                print(f"[超时取消] 订单 {order_no} 已取消，库存已回补")
+                print("[超时取消] 订单已取消，库存已回补")
                 guard.heartbeat(
                     stage="committed", order_no=order_no,
                     processed=processed_count, error_count=error_count,
@@ -264,7 +192,7 @@ def scan_timeout_orders(self):
             except Exception as e:
                 session.rollback()
                 error_count += 1
-                print(f"[超时取消] 订单 {order_no} 处理失败：{e}")
+                print(f"[超时取消] 处理失败 {type(e).__name__}")
                 # 记进运行标记，「最近一次异常」才能被 HTTP 接口读到
                 guard.record_error(e, order_no=order_no)
                 guard.heartbeat(
@@ -338,9 +266,9 @@ def cancel_single_order(order_no: str, reason: str = CancelReason.ADMIN):
                 detail_list,
                 stock_reason=StockChangeReason.MANUAL_ADJUST,
             )
-        except Exception as e:
+        except Exception:
             session.rollback()
-            return {"success": False, "reason": f"回补库存失败：{e}"}
+            return {"success": False, "reason": "回补库存失败，订单状态未更改"}
 
         session.commit()
         _invalidate_product_cache(product_ids)

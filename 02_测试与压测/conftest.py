@@ -35,19 +35,20 @@ if str(SRC_DIR) not in sys.path:
 # setdefault 完全无效——现象就是「单独跑 test_auth_bff 全过，整包跑却报
 # sqlalchemy Can't connect to MySQL」。conftest 是最早被导入的文件，
 # 在这里设环境变量才能保证一致性。
-# 用 setdefault：显式传了 DB_BACKEND 的环境（比如刻意连 MySQL 的验收）不被覆盖。
-# 每个进程一个独立的 sqlite 文件，避免并行/残留数据互相污染。
-os.environ.setdefault("DB_BACKEND", "sqlite")
-# 同上：.env 默认开鉴权，而单元测试大量直接打 TestClient 且不带签名头。
-# 这里钉死关闭；需要验鉴权的用例（test_auth*.py）自己用 override_secret +
-# 显式开关注入，不依赖 .env。
-os.environ.setdefault("AUTH_ENABLED", "false")
-os.environ.setdefault(
-    "SQLITE_PATH",
-    str(Path(tempfile.gettempdir()) / ("dianshang_pytest_%d.db" % os.getpid())),
+from isolated_db import local_redis_url
+
+_TEST_ROOT = tempfile.TemporaryDirectory(prefix="shop-pytest-")
+_tmp = Path(_TEST_ROOT.name)
+os.environ.update(
+    SHOP_IGNORE_DOTENV="1", DB_BACKEND="sqlite", SQLITE_PATH=str(_tmp / "db.sqlite"),
+    DB_URL="", REDIS_URL=local_redis_url(os.getenv("TEST_REDIS_URL")), REDIS_REQUIRED="false",
+    AUTH_ENABLED="false", AUTH_DEMO_LOGIN_ENABLED="false", AUTH_SECRET="",
+    LLM_API_KEY="", LANGCHAIN_TRACING_V2="false", LOG_TO_FILE="false", LOG_DIR=str(_tmp),
+    SCAN_STATE_DIR=str(_tmp), PRODUCT_CACHE_PREFIX=f"test:{_tmp.name}:product:",
+    RAG_INDEX_PATH=str(_tmp / "products.json"), SCAN_LOCK_NAME=f"test:{_tmp.name}:scan",
+    CELERY_BEAT_NAMESPACE=f"test:{_tmp.name}:beat",
 )
 
-#: TracedTask 使用的 logger 名（celery/utils/log.py 的 get_logger('celery.trace')）
 TRACE_LOGGER_NAME = "celery.trace"
 
 

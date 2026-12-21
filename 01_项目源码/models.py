@@ -84,6 +84,10 @@ class CartItem(Base):
 # ==================== 订单 ====================
 class Order(Base):
     __tablename__ = "order"
+    __table_args__ = (
+        Index("ix_order_status_expiry", "status", "expire_time", "id"),
+        Index("ix_order_user_created", "user_id", "created_at", "id"),
+    )
 
     id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
     order_no: Mapped[str] = mapped_column(String(40), unique=True, nullable=False, index=True)
@@ -103,7 +107,7 @@ class Order(Base):
     cancel_reason: Mapped[str] = mapped_column(String(100), default="")
 
     details: Mapped[list["OrderItem"]] = relationship(
-        back_populates="order", cascade="all, delete-orphan"
+        back_populates="order", cascade="all, delete-orphan", order_by="OrderItem.id"
     )
 
 

@@ -169,7 +169,7 @@ def seed_users():
         for username, nickname in [("testuser1", "测试用户一"), ("testuser2", "测试用户二")]:
             existing = session.query(User).filter(User.username == username).first()
             if not existing:
-                session.add(User(username=username, nickname=nickname, phone="13800000000"))
+                session.add(User(username=username, nickname=nickname))
         session.commit()
         print("[造数] 测试用户创建完成")
     finally:

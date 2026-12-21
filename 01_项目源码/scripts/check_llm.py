@@ -28,17 +28,12 @@ def main() -> int:
     print("=" * 58)
     print("大模型配置")
     print("=" * 58)
-    print(f"BASE_URL : {config.LLM_BASE_URL}")
-    print(f"MODEL    : {config.LLM_MODEL_NAME}")
-    print(f"KEY      : {'已填写（' + config.LLM_API_KEY[:6] + '...）' if config.has_api_key else '未填写'}")
+    print("密钥已设置" if config.has_api_key else "未填写密钥")
     print(f"运行模式 : {'在线推理' if config.has_api_key else '离线演示模式（offline_demo）'}")
 
     if not config.has_api_key:
         print()
-        print("Key 还没填，Agent 会一直走离线规则模式。填写方式二选一：")
-        print("  1) 在项目根目录建 .env，写 LLM_API_KEY=你的key")
-        print("  2) 直接改 01_项目源码/config.py 里 LLM_API_KEY 的默认值")
-        print("拿 Key：https://open.bigmodel.cn → API Keys → 新建")
+        print("离线模式无需密钥。")
         return 1
 
     try:
@@ -61,12 +56,12 @@ def main() -> int:
             messages=[{"role": "user", "content": "只回两个字：你好"}],
         )
     except Exception as exc:  # noqa: BLE001 - 要把真实错误原样打给用户看
-        print(f"[失败] {type(exc).__name__}: {exc}")
+        print(f"[失败] {type(exc).__name__}")
         print("常见原因：Key 写错或已失效 / base_url 与 Key 所属平台不匹配 / 账号被限流")
         return 1
     cost = time.time() - t0
     print(f"[通过] 耗时 {cost:.2f}s")
-    print(f"       回复：{resp.choices[0].message.content.strip()[:80]}")
+
 
     # ---------- 第二关：Function Calling ----------
     print()
@@ -98,7 +93,7 @@ def main() -> int:
             tool_choice="auto",
         )
     except Exception as exc:  # noqa: BLE001
-        print(f"[失败] {type(exc).__name__}: {exc}")
+        print(f"[失败] {type(exc).__name__}")
         print("说明该模型在传入 tools 时报错，Agent 无法调用工具，需换模型")
         return 1
     cost = time.time() - t0

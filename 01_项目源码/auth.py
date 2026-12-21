@@ -119,9 +119,7 @@ def _check_replay(user_id: int, timestamp: str, signature: str,
     为什么必须做：时间窗内签名是「静态可用」的，抓一次包就能在窗口内重放
     任意次。下单有 ``request_id`` 幂等兜底，购物车加减没有，重放就是刷单/刷库存。
 
-    后端不可用时**放行并告警**（fail-open）：这是权衡后的选择——
-    缓存抖动导致全站 401 的代价，比「短暂少一层防护」更大；但必须留日志，
-    否则真出事时无法证明降级发生过。
+    要求共享防重放的环境在依赖异常时拒绝请求。
     """
     if not config.AUTH_REPLAY_PROTECTION:
         return
@@ -131,7 +129,9 @@ def _check_replay(user_id: int, timestamp: str, signature: str,
     if state is False:
         raise HTTPException(status_code=401, detail="签名已被使用（疑似重放），请重新生成签名")
     if state is None:
-        logger.warning("防重放判重后端不可用，本次请求放行（降级），userId=%s", user_id)
+        if config.REDIS_REQUIRED:
+            raise HTTPException(503, "身份验证暂不可用，请稍后重试")
+        logger.warning("可选缓存判重不可用，按本地演示策略降级")
 
 
 def verify_signature(user_id: int, timestamp: str, signature: str,

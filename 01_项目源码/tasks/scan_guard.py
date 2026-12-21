@@ -339,7 +339,6 @@ class ScanRunGuard(object):
                     "previous_run_id": previous.get("run_id"),
                     "previous_pid": previous.get("pid"),
                     "previous_stage": previous.get("stage"),
-                    "previous_current_order_no": previous.get("current_order_no"),
                 }
                 logger.error(json.dumps(payload, ensure_ascii=False))
                 self._record_evidence(
@@ -593,7 +592,9 @@ class ScanRunGuard(object):
             "budget_seconds": self.budget,
             "marker": marker,
         }
-        logger.error(json.dumps(payload, ensure_ascii=False))
+        summary = {k: payload[k] for k in ("event", "task", "detected_at", "processed",
+                                          "error_count", "elapsed_seconds", "marker_age_seconds") if k in payload}
+        logger.error(json.dumps(summary, ensure_ascii=False))
         self._append_evidence(payload)
         self._persist()
 
@@ -609,7 +610,9 @@ class ScanRunGuard(object):
             "stale_after_seconds": self.stale_after,
             "previous": previous,
         }
-        logger.error(json.dumps(payload, ensure_ascii=False))
+        summary = {k: payload[k] for k in ("event", "task", "detected_at", "processed",
+                                          "error_count", "elapsed_seconds", "marker_age_seconds") if k in payload}
+        logger.error(json.dumps(summary, ensure_ascii=False))
         self._append_evidence(payload)
 
     def _append_evidence(self, payload):
@@ -618,7 +621,7 @@ class ScanRunGuard(object):
             with open(self.evidence_path, "a", encoding="utf-8") as handle:
                 handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
         except Exception:  # pragma: no cover - 证据写不进去也不能拖垮业务
-            logger.warning("扫描证据写入失败：%s", self.evidence_path, exc_info=True)
+            logger.warning("扫描状态目录不可用或内容损坏")
 
     def _read_marker(self):
         try:
@@ -630,7 +633,7 @@ class ScanRunGuard(object):
         try:
             data = json.loads(raw)
         except ValueError:
-            logger.warning("扫描运行标记内容损坏，按「无标记」处理：%s", self.state_path)
+            logger.warning("扫描状态目录不可用或内容损坏")
             return None
         return data if isinstance(data, dict) else None
 
@@ -649,4 +652,4 @@ class ScanRunGuard(object):
             )
             os.replace(tmp_path, self.state_path)
         except Exception:  # pragma: no cover - 标记写不进去只降级，不中断扫描
-            logger.warning("扫描运行标记写入失败：%s", self.state_path, exc_info=True)
+            logger.warning("扫描状态目录不可用或内容损坏")

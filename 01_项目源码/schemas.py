@@ -71,7 +71,7 @@ class CreateOrderRequest(BaseModel):
         ...,
         min_length=8,
         max_length=64,
-        description="幂等键，前端每次点击生成一个 UUID。相同 request_id 重复提交只会创建一单",
+        description="幂等键，新订单生成一个 UUID，结果不确定时沿用原值。相同 request_id 重复提交只会创建一单",
     )
 
 
@@ -89,6 +89,7 @@ class OrderQueryResponse(BaseModel):
     total_amount: Decimal
     created_at: datetime
     expire_time: datetime
+    cancel_reason: str = ""
     product_title: str = ""
     quantity: int = 0
 

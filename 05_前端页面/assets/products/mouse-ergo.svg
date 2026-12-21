@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 200" width="320" height="200" role="img">
+<defs>
+<linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#fcfcfe"/><stop offset="1" stop-color="#eaeef6"/></linearGradient>
+<linearGradient id="screen" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#f8fafd"/><stop offset="1" stop-color="#e9eef8"/></linearGradient>
+<filter id="soft" x="-30%" y="-60%" width="160%" height="220%"><feGaussianBlur stdDeviation="5"/></filter>
+</defs>
+<rect width="320" height="200" fill="url(#bg)"/>
+<ellipse cx="160" cy="169" rx="84" ry="8" fill="#8d95ab" opacity="0.13" filter="url(#soft)"/>
+<ellipse cx="94" cy="130" rx="16" ry="12" fill="#f4f6fb" stroke="#d7dce7" stroke-width="1.5"/><g transform="rotate(-16 168 112)"><path d="M168 56 C200 56 212 90 212 118 C212 144 196 158 168 158 C140 158 124 144 124 118 C124 90 136 56 168 56 Z" fill="#ffffff" stroke="#d7dce7" stroke-width="2"/><path d="M168 60 v28" stroke="#e7ebf4" stroke-width="2"/><rect x="162" y="74" width="10" height="18" rx="5" fill="#f4f6fb" stroke="#e7ebf4" stroke-width="1"/></g>
+</svg>

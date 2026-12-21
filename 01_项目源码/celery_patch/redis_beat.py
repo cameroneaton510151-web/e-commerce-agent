@@ -15,7 +15,7 @@ beat。本模块针对这个痛点做源码级定制：
 
 启用方式::
 
-    app.conf.beat_scheduler = 'celery.contrib.redis_beat:RedisScheduler'
+    app.conf.beat_scheduler = 'celery_patch.redis_beat:RedisScheduler'
 
 Redis key 约定（``<ns>`` 由 ``REDIS_BEAT_NAMESPACE`` 配置，默认 ``celerybeat``）::
 
@@ -27,6 +27,7 @@ from __future__ import absolute_import, unicode_literals
 
 import json
 import time
+from tasks.beat_health import heartbeat_key
 from datetime import datetime, timedelta
 
 from celery.beat import ScheduleEntry, Scheduler
@@ -352,7 +353,15 @@ class RedisScheduler(Scheduler):
     def tick(self, *args, **kwargs):
         """覆写 tick：先热更新，再走官方调度逻辑。"""
         self.maybe_reload()
-        return super().tick(*args, **kwargs)
+        interval = super().tick(*args, **kwargs)
+        now = time.monotonic()
+        if now >= getattr(self, "_next_heartbeat", 0):
+            self._next_heartbeat = now + 5
+            try:
+                self.redis.set(heartbeat_key(self.namespace), "ok", ex=90)
+            except Exception as exc:
+                logger.warning("调度心跳写入失败 error=%s", type(exc).__name__)
+        return interval
 
     # ------------------------------------------------------------------
     # 面向运维 / HTTP 接口的增删改

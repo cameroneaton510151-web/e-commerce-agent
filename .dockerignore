@@ -50,3 +50,10 @@ desktop.ini
 Dockerfile
 docker-compose.yml
 .dockerignore
+.demo/
+.venv/
+.env.*
+!.env.example
+03_数据/*.json
+02_测试与压测/
+04_文档/

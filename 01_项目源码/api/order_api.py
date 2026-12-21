@@ -1,28 +1,4 @@
-# -*- coding: utf-8 -*-
-"""
-订单接口 —— 全项目最核心的一块
-================================
-POST /api/orders                   下单（防超卖 + 防重复提交）
-POST /api/orders/{order_no}/pay     支付
-POST /api/orders/{order_no}/cancel  取消并回补库存
-GET  /api/orders                   我的订单列表
-GET  /api/orders/{order_no}         订单详情
-
-两个核心机制（面试必问，代码里都有对应实现）：
-
-【一】防超卖 —— 用数据库的原子 UPDATE，不靠"先查后改"
-    UPDATE product SET stock = stock - N WHERE id = ? AND stock >= N
-    WHERE 里的 stock >= N 让数据库的行锁来保证原子性。
-    受影响行数 = 0 就说明库存不够，直接失败。
-    ★ 绝对不能写成"先 SELECT 查库存，判断够不够，再 UPDATE"——并发下必然超卖。
-
-【二】防重复下单 —— 数据库唯一索引 + 幂等键
-    idempotency_key 表上有 (user_id, request_id) 的唯一索引。
-    同一请求重复提交时，第二次插入会触发唯一键冲突，捕获后返回第一次的订单。
-    ★ 靠数据库唯一约束而不是靠代码 if exists，才能在并发下真正防住。
-"""
-
-import time
+"""单商品下单、模拟支付与取消。事务提交后再清缓存。"""
 import uuid
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -40,6 +16,7 @@ from auth import ensure_order_owner, get_current_user_id, resolve_user_id
 from db import get_db
 from logging_setup import get_logger
 from models import IdempotencyKey, StockLog, Order, OrderItem, Product
+from services.orders import claim_order, refund_stock, recent_orders, invalidate_product_cache
 from schemas import CreateOrderRequest, CreateOrderResponse, OrderQueryResponse
 
 router = APIRouter(prefix="/api/orders", tags=["order"])
@@ -47,8 +24,86 @@ logger = get_logger(__name__)
 
 
 def gen_order_no() -> str:
-    """订单号规则：ORD + 年月日时分秒 + 6 位随机，共 23 位"""
     return "ORD" + datetime.now().strftime("%Y%m%d%H%M%S") + uuid.uuid4().hex[:6].upper()
+
+
+def _replay(db: Session, request: CreateOrderRequest) -> Optional[CreateOrderResponse]:
+    """同一用户的请求编号只对应同一商品与数量。"""
+    row = (
+        db.query(IdempotencyKey.status, Order, OrderItem)
+        .select_from(IdempotencyKey)
+        .outerjoin(Order, (Order.order_no == IdempotencyKey.order_no)
+                   & (Order.user_id == IdempotencyKey.user_id))
+        .outerjoin(OrderItem, OrderItem.order_id == Order.id)
+        .filter(IdempotencyKey.user_id == request.user_id,
+                IdempotencyKey.request_id == request.request_id)
+        .order_by(OrderItem.id)
+        .first()
+    )
+    if row is None:
+        return None
+    status, order, detail = row
+    if status != IdempotencyStatus.DONE or order is None or detail is None:
+        # 旧版遗留占位须人工对账，不能清掉后重复下单。
+        raise HTTPException(409, "订单正在处理中，请稍后刷新")
+    if (detail.product_id, detail.quantity) != (request.product_id, request.quantity):
+        raise HTTPException(409, "该请求编号已用于另一笔下单，请核对商品和数量")
+    return CreateOrderResponse(
+        order_no=order.order_no, total_amount=order.total_amount, status=order.status,
+        expire_time=order.expire_time, is_duplicate_request=True,
+    )
+
+
+def _create_once(db: Session, request: CreateOrderRequest) -> CreateOrderResponse:
+    """占位、条件扣库、订单、明细和流水一起提交或一起撤销。"""
+    key = IdempotencyKey(user_id=request.user_id, request_id=request.request_id,
+                         status=IdempotencyStatus.PROCESSING)
+    db.add(key)
+    try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        previous = _replay(db, request)
+        if previous is not None:
+            return previous
+        raise
+
+    result = db.execute(
+        update(Product)
+        .where(Product.id == request.product_id, Product.is_on_sale == 1,
+               Product.stock >= request.quantity)
+        .values(stock=Product.stock - request.quantity, version=Product.version + 1)
+        .execution_options(synchronize_session=False)
+    )
+    item = db.get(Product, request.product_id, populate_existing=True)
+    if result.rowcount != 1:
+        if item is None:
+            raise HTTPException(404, "商品不存在")
+        if not item.is_on_sale:
+            raise HTTPException(400, "商品已下架")
+        raise HTTPException(400, f"库存不足，当前只剩 {item.stock} 件")
+
+    now = datetime.now()
+    number = gen_order_no()
+    expires = now + timedelta(minutes=ORDER_TIMEOUT_MINUTES)
+    price = Decimal(str(item.price))
+    total = price * request.quantity
+    order = Order(order_no=number, user_id=request.user_id, total_amount=total,
+                  status=OrderStatus.PENDING, created_at=now, expire_time=expires)
+    db.add(order)
+    db.flush()
+    db.add(OrderItem(order_id=order.id, product_id=item.id, product_title=item.title,
+                     unit_price=price, quantity=request.quantity))
+    db.add(StockLog(product_id=item.id, change_qty=-request.quantity,
+                    stock_before=item.stock + request.quantity, stock_after=item.stock,
+                    reason=StockChangeReason.ORDER_DEDUCT, related_order_no=number))
+    key.status, key.order_no = IdempotencyStatus.DONE, number
+    response = CreateOrderResponse(
+        order_no=number, total_amount=total, status=OrderStatus.PENDING,
+        expire_time=expires, is_duplicate_request=False,
+    )
+    db.commit()
+    return response
 
 
 @router.post("", response_model=CreateOrderResponse, summary="create_order")
@@ -57,186 +112,34 @@ def create_order(
     db: Session = Depends(get_db),
     signed_user_id: Optional[int] = Depends(get_current_user_id),
 ):
-    # 鉴权开启时以签名身份为准，请求体里的 user_id 不得声明成别人
     request.user_id = resolve_user_id(request.user_id, signed_user_id)
-
-    # ---------- 第 1 步：查幂等键，命中就直接返回历史订单 ----------
-    history = (
-        db.query(IdempotencyKey)
-        .filter(IdempotencyKey.user_id == request.user_id, IdempotencyKey.request_id == request.request_id)
-        .first()
-    )
-    if history and history.status == IdempotencyStatus.DONE and history.order_no:
-        old_order = db.query(Order).filter(Order.order_no == history.order_no).first()
-        if old_order:
-            logger.info("幂等命中，直接返回历史订单：user_id=%s request_id=%s order_no=%s",
-                        request.user_id, request.request_id, old_order.order_no)
-            return CreateOrderResponse(
-                order_no=old_order.order_no,
-                total_amount=old_order.total_amount,
-                status=old_order.status,
-                expire_time=old_order.expire_time,
-                is_duplicate_request=True,
-            )
-
-    # ---------- 第 2 步：抢占幂等键（唯一索引兜底） ----------
-    idempotency_record = IdempotencyKey(
-        user_id=request.user_id, request_id=request.request_id, status=IdempotencyStatus.PROCESSING
-    )
-    try:
-        db.add(idempotency_record)
-        db.commit()
-    except IntegrityError as exc:
-        db.rollback()
-        # 只有 (user_id, request_id) 唯一键冲突才是重复请求。
-        # 其他完整性错误（例如主键没自增、NOT NULL 失败）必须照实抛出，
-        # 否则真实 bug 会被伪装成「订单正在处理中」，线上根本查不出来。
-        duplicate = (
-            db.query(IdempotencyKey)
-            .filter(
-                IdempotencyKey.user_id == request.user_id,
-                IdempotencyKey.request_id == request.request_id,
-            )
-            .first()
-        )
-        if duplicate is None:
-            raise HTTPException(status_code=500, detail=f"幂等键写入失败：{exc.orig}") from exc
-        # 并发下另一个线程刚插进去，说明是重复请求
-        return existing_order_response(db, request, wait_seconds=0.5)
-
-    # ---------- 第 3 步：分布式锁，防同一用户连点 ----------
+    previous = _replay(db, request)
+    if previous is not None:
+        return previous
+    # 等待锁期间释放连接及 MySQL 的旧快照。
+    db.rollback()
     lock_name = f"lock:order:{request.user_id}:{request.product_id}"
-    lock_acquired = cache_utils.try_lock(lock_name, ttl_seconds=10, wait_seconds=3)
-    if not lock_acquired:
-        logger.warning("下单分布式锁未获取，判定为连点：user_id=%s product_id=%s request_id=%s",
-                       request.user_id, request.product_id, request.request_id)
-        return existing_order_response(db, request, wait_seconds=2.0)
-
+    token = cache_utils.try_lock_owned(lock_name, ttl_seconds=10, wait_seconds=3)
+    if not token:
+        previous = _replay(db, request)
+        if previous is not None:
+            return previous
+        raise HTTPException(409, "订单正在处理中，请稍后刷新")
     try:
-        # ---------- 第 4 步：原子扣减库存（防超卖的核心） ----------
-        update_stmt = (
-            update(Product)
-            .where(Product.id == request.product_id)
-            .where(Product.stock >= request.quantity)
-            .where(Product.is_on_sale == 1)
-            .values(stock=Product.stock - request.quantity, version=Product.version + 1)
-        )
-        result = db.execute(update_stmt)
-        if result.rowcount == 0:
-            # 受影响行数为 0：要么商品不存在/下架，要么库存不够
-            db.rollback()
-            db.query(IdempotencyKey).filter(
-                IdempotencyKey.user_id == request.user_id,
-                IdempotencyKey.request_id == request.request_id,
-            ).delete()
-            db.commit()
-            logger.warning("原子扣库存失败：user_id=%s product_id=%s quantity=%s",
-                           request.user_id, request.product_id, request.quantity)
-            item = db.query(Product).filter(Product.id == request.product_id).first()
-            if not item:
-                raise HTTPException(status_code=404, detail="商品不存在")
-            if not item.is_on_sale:
-                raise HTTPException(status_code=400, detail="商品已下架")
-            raise HTTPException(
-                status_code=400,
-                detail=f"库存不足，当前只剩 {item.stock} 件，已被抢光",
-            )
-
-        # 查出扣减后的商品（拿标题和价格做快照）
-        db.flush()
-        item = db.query(Product).filter(Product.id == request.product_id).first()
-
-        # ---------- 第 5 步：写订单主表 + 明细 + 库存流水 ----------
-        unit_price = Decimal(str(item.price))
-        total_amount = unit_price * request.quantity
-        order_no = gen_order_no()
-        expire_time = datetime.now() + timedelta(minutes=ORDER_TIMEOUT_MINUTES)
-
-        new_order = Order(
-            order_no=order_no,
-            user_id=request.user_id,
-            total_amount=total_amount,
-            status=OrderStatus.PENDING,
-            created_at=datetime.now(),
-            expire_time=expire_time,
-        )
-        db.add(new_order)
-        db.flush()  # 触发插入，拿到自增 id
-
-        db.add(
-            OrderItem(
-                order_id=new_order.id,
-                product_id=item.id,
-                product_title=item.title,
-                unit_price=unit_price,
-                quantity=request.quantity,
-            )
-        )
-
-        db.add(
-            StockLog(
-                product_id=item.id,
-                change_qty=-request.quantity,
-                stock_before=item.stock + request.quantity,
-                stock_after=item.stock,
-                reason=StockChangeReason.ORDER_DEDUCT,
-                related_order_no=order_no,
-            )
-        )
-
-        # ---------- 第 6 步：回填幂等键状态 ----------
-        idempotency_record.status = IdempotencyStatus.DONE
-        idempotency_record.order_no = order_no
-
-        db.commit()
-
-        logger.info("下单成功 order_no=%s user_id=%s product_id=%s quantity=%s total=%s",
-                    order_no, request.user_id, item.id, request.quantity, total_amount)
-
-        # 商品缓存失效，避免前端看到旧库存
-        cache_utils.delete(f"product:{item.id}")
-
-        return CreateOrderResponse(
-            order_no=order_no,
-            total_amount=total_amount,
-            status=OrderStatus.PENDING,
-            expire_time=expire_time,
-            is_duplicate_request=False,
-        )
-
+        result = _create_once(db, request)
+        if not result.is_duplicate_request:
+            invalidate_product_cache([request.product_id])
+            logger.info("下单成功 product_id=%s quantity=%s", request.product_id, request.quantity)
+        return result
     except HTTPException:
-        raise
-    except Exception as e:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"下单失败：{e}")
+        raise
+    except Exception as exc:
+        db.rollback()
+        logger.error("下单事务失败 product_id=%s error=%s", request.product_id, type(exc).__name__)
+        raise HTTPException(500, "下单失败，请使用原请求编号重试") from None
     finally:
-        cache_utils.release_lock(lock_name)
-
-
-def existing_order_response(db: Session, request: CreateOrderRequest, wait_seconds: float = 0.0) -> CreateOrderResponse:
-    """并发重复请求时，等一会儿读第一次创建的订单返回"""
-    if wait_seconds:
-        time.sleep(wait_seconds)
-
-    for _ in range(10):
-        record = (
-            db.query(IdempotencyKey)
-            .filter(IdempotencyKey.user_id == request.user_id, IdempotencyKey.request_id == request.request_id)
-            .first()
-        )
-        if record and record.status == IdempotencyStatus.DONE and record.order_no:
-            old_order = db.query(Order).filter(Order.order_no == record.order_no).first()
-            if old_order:
-                return CreateOrderResponse(
-                    order_no=old_order.order_no,
-                    total_amount=old_order.total_amount,
-                    status=old_order.status,
-                    expire_time=old_order.expire_time,
-                    is_duplicate_request=True,
-                )
-        time.sleep(0.1)
-
-    raise HTTPException(status_code=409, detail="订单正在处理中，请稍后刷新")
+        cache_utils.release_lock_owned(lock_name, token)
 
 
 @router.post("/{order_no}/pay", summary="pay_order")
@@ -245,24 +148,33 @@ def pay_order(
     db: Session = Depends(get_db),
     signed_user_id: Optional[int] = Depends(get_current_user_id),
 ):
-    order_record = db.query(Order).filter(Order.order_no == order_no).first()
-    if not order_record:
-        raise HTTPException(status_code=404, detail="订单不存在")
-    # 订单号在 url 里，任何人拿到别人的订单号都能支付，必须校验归属
-    ensure_order_owner(order_record.user_id, signed_user_id)
-    if order_record.status == OrderStatus.PAID:
-        return {"code": 0, "message": "订单已支付，无需重复支付", "data": {"order_no": order_no}}
-    if order_record.status != OrderStatus.PENDING:
-        raise HTTPException(status_code=400, detail=f"当前状态 {order_record.status} 不能支付")
-    if datetime.now() > order_record.expire_time:
-        raise HTTPException(status_code=400, detail="订单已超时，请重新下单")
+    order = db.query(Order).filter_by(order_no=order_no).first()
+    if order is None:
+        raise HTTPException(404, "订单不存在")
+    ensure_order_owner(order.user_id, signed_user_id)
+    now = datetime.now()
+    affected = db.execute(
+        update(Order)
+        .where(Order.id == order.id, Order.user_id == order.user_id,
+               Order.status == OrderStatus.PENDING, Order.expire_time >= now)
+        .values(status=OrderStatus.PAID, paid_at=now)
+        .execution_options(synchronize_session=False)
+    ).rowcount
+    if affected == 1:
+        db.commit()
+        logger.info("模拟支付完成")
+        return {"code": 0, "message": "支付成功", "data": {"order_no": order_no}}
 
-    order_record.status = OrderStatus.PAID
-    order_record.paid_at = datetime.now()
-    db.commit()
-    logger.info("支付成功 order_no=%s user_id=%s amount=%s",
-                order_no, order_record.user_id, order_record.total_amount)
-    return {"code": 0, "message": "支付成功", "data": {"order_no": order_no}}
+    db.rollback()
+    current = db.query(Order).filter_by(order_no=order_no).first()
+    if current is None:
+        raise HTTPException(404, "订单不存在")
+    ensure_order_owner(current.user_id, signed_user_id)
+    if current.status == OrderStatus.PAID:
+        return {"code": 0, "message": "订单已支付，无需重复支付", "data": {"order_no": order_no}}
+    if current.status == OrderStatus.PENDING and current.expire_time < now:
+        raise HTTPException(400, "订单已超时，请重新下单")
+    raise HTTPException(400, f"当前状态 {current.status} 不能支付")
 
 
 @router.post("/{order_no}/cancel", summary="cancel_order")
@@ -277,21 +189,16 @@ def cancel_order(
     # 取消会影响库存与资金，归属校验必不可少
     ensure_order_owner(order_record.user_id, signed_user_id)
 
-    # 复用超时取消链路的「原子抢占 + 原位加法回补」：
-    # 旧写法是「先查状态 → 再无条件 UPDATE 回补」，并发下用户连点两次、
-    # 或用户取消与定时扫描撞在同一个订单上，都会把库存回补两遍。
-    from tasks.cancel_timeout_orders import _claim_order, _invalidate_product_cache, _refund_stock
-
     order_id = order_record.id
     try:
-        if not _claim_order(db, order_id, cancel_reason=CancelReason.USER):
+        if not claim_order(db, order_id, cancel_reason=CancelReason.USER):
             db.rollback()
             # 状态码保持 400（与旧实现的「当前状态不能取消」一致），只是改成由数据库
             # 的条件 UPDATE 判负，不再是先查后改的竞态判断
             raise HTTPException(status_code=400, detail="订单状态已变化（可能已被取消），请刷新后重试")
 
         detail_list = db.query(OrderItem).filter(OrderItem.order_id == order_id).all()
-        product_ids = _refund_stock(
+        product_ids = refund_stock(
             db,
             order_no,
             detail_list,
@@ -302,9 +209,10 @@ def cancel_order(
         raise
     except Exception as e:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"取消失败：{e}")
+        logger.error("取消事务失败 error=%s", type(e).__name__)
+        raise HTTPException(500, "取消失败，请稍后重试") from None
 
-    _invalidate_product_cache(product_ids)
+    invalidate_product_cache(product_ids)
     return {"code": 0, "message": "已取消，库存已回补", "data": {"order_no": order_no}}
 
 
@@ -318,18 +226,10 @@ def list_orders(
 ):
     user_id = resolve_user_id(user_id, signed_user_id)
 
-    orders = (
-        db.query(Order)
-        .filter(Order.user_id == user_id)
-        .order_by(Order.created_at.desc())
-        .offset((page - 1) * page_size)
-        .limit(page_size)
-        .all()
-    )
-
+    orders = recent_orders(db, user_id, page_size, (page - 1) * page_size)
     result = []
     for order in orders:
-        first_item = db.query(OrderItem).filter(OrderItem.order_id == order.id).first()
+        first_item = order.details[0] if order.details else None
         result.append(
             OrderQueryResponse(
                 order_no=order.order_no,
@@ -337,6 +237,7 @@ def list_orders(
                 total_amount=order.total_amount,
                 created_at=order.created_at,
                 expire_time=order.expire_time,
+                cancel_reason=order.cancel_reason or "",
                 product_title=first_item.product_title if first_item else "",
                 quantity=first_item.quantity if first_item else 0,
             )
@@ -363,6 +264,7 @@ def get_order_detail(
         total_amount=order_record.total_amount,
         created_at=order_record.created_at,
         expire_time=order_record.expire_time,
+        cancel_reason=order_record.cancel_reason or "",
         product_title=first_item.product_title if first_item else "",
         quantity=first_item.quantity if first_item else 0,
     )

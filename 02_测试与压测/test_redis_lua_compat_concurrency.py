@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Redis 5.x 兼容补丁的并发压测与边界覆盖（此前只有单线程单元测试）。
 
-被测模块：``00_运行环境/celery-5.7.0-src/celery/contrib/redis_lua_compat.py``
+被测模块：``01_项目源码/celery_patch/redis_lua_compat.py``
 补齐的是两处此前完全没有并发覆盖的补丁：
 
 1. ``COMPAT_REFRESH_BINDING``：把 ``ZADD ... GT``（Redis 6.2+）换成
@@ -14,9 +14,8 @@
    visibility timeout 时，必须做到「不重复入队、不丢消息」，本文件用
    多连接并发扫描验证。
 
-需要一台真实 Redis（默认取本机 6380 的 15 号库，避免污染业务数据；
-可用环境变量 ``COMPAT_TEST_REDIS_URL`` 覆盖）。Redis 不可用时整个文件
-skip，不影响其余回归用例。
+真实 Redis 用例需显式配置 RUN_REDIS_COMPAT=1 及 COMPAT_TEST_REDIS_URL，
+仅允许专用本机实例的空 15 号库。
 """
 from __future__ import absolute_import, unicode_literals
 
@@ -35,14 +34,24 @@ from kombu.transport import redis as kombu_redis
 from kombu.utils.json import dumps
 
 # 补丁必须在 kombu transport 首次使用之前导入（与 tasks/celery_app.py 保持一致）
-import celery.contrib.redis_lua_compat as compat
+import celery_patch.redis_lua_compat as compat
 
 # redis-py >= 5 在连到 Redis 5.x 时会尝试 RESP3 并回落到 RESP2，逐连接告警；
 # 这里只关心补丁行为，屏蔽该噪声。
 warnings.filterwarnings('ignore', message='.*does not support HELLO.*')
 
-TEST_REDIS_URL = os.environ.get(
-    'COMPAT_TEST_REDIS_URL', 'redis://127.0.0.1:6380/15')
+from isolated_db import local_redis_url
+from urllib.parse import urlsplit
+
+
+def _compat_url():
+    if os.getenv("RUN_REDIS_COMPAT") != "1" or not os.getenv("COMPAT_TEST_REDIS_URL"):
+        pytest.skip("Redis 兼容用例需要独占的 15 号空库")
+    url = local_redis_url(os.environ["COMPAT_TEST_REDIS_URL"])
+    if urlsplit(url).path != "/15":
+        pytest.fail("仅允许隔离测试 Redis 的 15 号空库")
+    return url
+
 
 #: 队列 visibility timeout（秒）。压测注入的消息 age 远大于它，保证「已超时」。
 VISIBILITY_TIMEOUT = 1
@@ -66,30 +75,30 @@ ROUTING_KEY = 'compat_rk'
 # ---------------------------------------------------------------------------
 @pytest.fixture(scope='module')
 def redis_url():
-    """确认 Redis 可用；不可用则整体 skip（CI 里没起 Redis 也不该红）。"""
-    probe = redis.Redis.from_url(TEST_REDIS_URL, protocol=2)
-    try:
-        probe.ping()
-    except Exception as exc:  # pragma: no cover - 环境缺失路径
-        pytest.skip('Redis 不可用(%s): %s' % (TEST_REDIS_URL, exc))
-    version = probe.info().get('redis_version', '0')
-    probe.flushdb()
-    probe.close()
-    if not version.startswith('5.'):
-        pytest.skip(
-            '当前 Redis %s 已原生支持 ZADD GT / ZRANGE BYSCORE REV，'
-            '补丁路径无需验证' % version)
-    return TEST_REDIS_URL
+    url = _compat_url()
+    with redis.Redis.from_url(url, protocol=2) as probe:
+        if probe.dbsize():
+            pytest.fail("测试需要独立的空库")
+        if not probe.info().get("redis_version", "").startswith("5."):
+            pytest.skip("兼容性回归使用 Redis 5")
+    return url
 
 
 @pytest.fixture()
 def raw(redis_url):
-    """每条用例一个干净的 15 号库。"""
-    client = redis.Redis.from_url(redis_url, protocol=2)
-    client.flushdb()
-    yield client
-    client.flushdb()
-    client.close()
+    with redis.Redis.from_url(redis_url, protocol=2) as client:
+        if client.dbsize():
+            pytest.fail("需要空的独立 Redis 库")
+        try:
+            yield client
+        finally:
+            # 仅清理本套测试使用的固定队列、绑定和消息键。
+            keys = [BINDING_SET_KEY, BINDING_DEADLINES_KEY, QUEUE, "probe_q",
+                    "_kombu.binding.probe_ex", "_kombu.binding.compat_ex",
+                    "_kombu.binding_permanent.probe_ex", "_kombu.binding_permanent.compat_ex",
+                    "_kombu.binding_deadlines", "unacked", "unacked_index", "unacked_mutex"]
+            if keys:
+                client.delete(*keys)
 
 
 @pytest.fixture()
@@ -565,15 +574,7 @@ class TestRestoreVisibleConcurrency:
 # 所以用自己的可达性夹具，避免跟着 redis_url 一起被版本检查 skip 掉。
 @pytest.fixture()
 def any_redis_url():
-    url = os.environ.get('COMPAT_TEST_REDIS_URL', TEST_REDIS_URL)
-    probe = redis.Redis.from_url(url, protocol=2)
-    try:
-        probe.ping()
-    except Exception as exc:  # pragma: no cover - 环境缺失路径
-        pytest.skip('Redis 不可用(%s): %s' % (url, exc))
-    finally:
-        probe.close()
-    return url
+    return _compat_url()
 
 
 class TestResp2Protocol:

@@ -4,28 +4,30 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>AI 电商平台 · 前端演示</title>
-  <link rel="stylesheet" href="./style.css" />
+  <link rel="stylesheet" href="./style.css?v=20261211d" />
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
-      <span class="logo">AI</span>
-      <div>
+      <span class="logo" aria-hidden="true">AI</span>
+      <div class="brandtext">
         <h1>AI 电商平台</h1>
         <p class="sub">交易链路 · 智能导购 · 并发安全</p>
       </div>
     </div>
+
     <div class="statusbar" id="statusbar">
       <span class="pill" id="pill-db">数据库检测中…</span>
       <span class="pill" id="pill-cache">缓存检测中…</span>
       <span class="pill" id="pill-llm">大模型检测中…</span>
       <span class="pill" id="pill-latency">—</span>
     </div>
+
     <div class="userbox">
       <label for="userSelect">当前用户</label>
       <select id="userSelect">
-        <option value="1">用户 1（张小明）</option>
-        <option value="2">用户 2（李小红）</option>
+        <option value="1">用户 1（测试用户一）</option>
+        <option value="2">用户 2（测试用户二）</option>
       </select>
       <button class="ghost" id="btnDocs" title="打开 Swagger 接口文档">接口文档</button>
     </div>
@@ -39,20 +41,22 @@
         <span class="muted" id="goodsTotal">—</span>
       </div>
 
-      <div class="filters">
-        <input type="search" id="keyword" placeholder="搜索标题或卖点，如：降噪 / 机械键盘" />
-        <input type="number" id="minPrice" placeholder="最低价" min="0" step="1" />
-        <input type="number" id="maxPrice" placeholder="最高价" min="0" step="1" />
-        <select id="pageSize">
-          <option value="12">12 条/页</option>
-          <option value="24" selected>24 条/页</option>
-          <option value="48">48 条/页</option>
-        </select>
-        <button class="primary" id="btnSearch">搜索</button>
-        <button class="ghost" id="btnReset">重置</button>
-      </div>
+      <div class="filterbar">
+        <div class="filters">
+          <input type="search" id="keyword" placeholder="搜索标题或卖点，如：降噪 / 机械键盘" />
+          <input type="number" id="minPrice" placeholder="最低价" min="0" step="1" />
+          <input type="number" id="maxPrice" placeholder="最高价" min="0" step="1" />
+          <select id="pageSize">
+            <option value="12">12 条/页</option>
+            <option value="24" selected>24 条/页</option>
+            <option value="48">48 条/页</option>
+          </select>
+          <button class="primary" id="btnSearch">搜索</button>
+          <button class="ghost" id="btnReset">重置</button>
+        </div>
 
-      <div class="chips" id="categoryChips"></div>
+        <div class="chips" id="categoryChips"></div>
+      </div>
 
       <div class="grid" id="goodsGrid">
         <p class="muted">加载中…</p>
@@ -81,9 +85,28 @@
       </div>
 
       <div class="tabs" id="tabs">
-        <button class="tab active" data-tab="cart">购物车<span class="badge" id="cartBadge">0</span></button>
-        <button class="tab" data-tab="orders">我的订单</button>
-        <button class="tab" data-tab="agent">智能导购</button>
+        <button class="tab active" data-tab="cart">
+          <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M2.5 3.5h1.8l1.6 8.4a1.5 1.5 0 0 0 1.5 1.2h6.9a1.5 1.5 0 0 0 1.5-1.2l1-5H5.2" />
+            <circle cx="8" cy="16.2" r="1.2" />
+            <circle cx="14.6" cy="16.2" r="1.2" />
+          </svg>
+          购物车<span class="badge" id="cartBadge">0</span>
+        </button>
+        <button class="tab" data-tab="orders">
+          <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M5.5 2.8h9a1 1 0 0 1 1 1v13.4l-2.4-1.6-2.1 1.6-2-1.6-2.4 1.6V3.8a1 1 0 0 1 1-1Z" />
+            <path d="M7.8 6.6h4.6M7.8 9.8h4.6" />
+          </svg>
+          我的订单
+        </button>
+        <button class="tab" data-tab="agent">
+          <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3.5 5.2a1.2 1.2 0 0 1 1.2-1.2h10.6a1.2 1.2 0 0 1 1.2 1.2v7.2a1.2 1.2 0 0 1-1.2 1.2H9l-3.8 2.8v-2.8h-.5a1.2 1.2 0 0 1-1.2-1.2V5.2Z" />
+            <path d="M7.2 8.8h.01M10 8.8h.01M12.8 8.8h.01" stroke-width="2" />
+          </svg>
+          智能导购
+        </button>
       </div>
 
       <!-- 购物车 -->
@@ -136,6 +159,6 @@
     </div>
   </div>
 
-  <script src="./app.js"></script>
+  <script src="./app.js?v=20261211d"></script>
 </body>
 </html>

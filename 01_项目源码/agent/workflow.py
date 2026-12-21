@@ -16,7 +16,7 @@ Agent 工作流（LangGraph 状态机）
 3. 想加新能力（比如退款、比价），只要加一个节点和一条边，不用改老代码
 
 三道保险（防失控）：
-- 步数上限 Agent最大步数 = 5，走完强制出结果
+- 步数上限 Agent最大步数 = 12，走完强制出结果
 - 工具调用上限 Agent工具调用上限 = 8，超了也不许再调
 - 每个节点都有 try/except，出错写进 State 的 错误信息 字段，不让异常穿透导致整轮对话崩掉
 """
@@ -47,13 +47,13 @@ def node_understand_intent(status: ChatState) -> Dict[str, Any]:
     try:
         if has_api_key:
             prompt = [
-                {"role": "system", "content": "判断用户意图，只能从这几个里选一个回答：搜索商品、查订单、加购物车、闲聊。只回答词，不要解释。"},
+                {"role": "system", "content": "判断用户意图，只能从这几个里选一个回答：搜索商品、查订单、查购物车、加购物车、闲聊。只回答词，不要解释。"},
                 {"role": "user", "content": status["user_message"]},
             ]
             text, _ = call_llm(prompt, allowed_tools=False)
             intent = (text or "").strip()
             # 模型可能话多，做一次归一化
-            for candidates in ["搜索商品", "查订单", "加购物车", "闲聊"]:
+            for candidates in ["搜索商品", "查订单", "查购物车", "加购物车", "闲聊"]:
                 if candidates in intent:
                     intent = candidates
                     break
@@ -69,7 +69,7 @@ def node_understand_intent(status: ChatState) -> Dict[str, Any]:
             "intent": "搜索商品",
             "intent_confidence": 0.3,
             "step_count": status["step_count"] + 1,
-            "error_message": status["error_message"] + f"意图识别异常：{e}; ",
+            "error_message": status["error_message"] + f"意图识别异常 {type(e).__name__} ",
         }
 
 
@@ -93,7 +93,7 @@ def node_plan_decision(status: ChatState) -> Dict[str, Any]:
     new_step_count = status["step_count"] + 1
 
     # 安全检查：步数或工具次数超限，直接收尾
-    if new_step_count > AGENT_MAX_STEPS or status["tool_call_count"] >= AGENT_MAX_TOOL_CALLS:
+    if new_step_count + 2 > AGENT_MAX_STEPS or status["tool_call_count"] >= AGENT_MAX_TOOL_CALLS:
         return {"is_finished": True, "step_count": new_step_count}
 
     if not has_api_key:
@@ -166,14 +166,14 @@ def node_plan_decision(status: ChatState) -> Dict[str, Any]:
     try:
         text, tool_call = call_llm(messages, allowed_tools=True)
     except Exception as e:
-        # 大模型调用失败（网络/额度/Key失效），降级为离线逻辑
-        return {
-            "is_finished": False,
-            "step_count": new_step_count,
-            "error_message": status["error_message"] + f"大模型调用失败：{str(e)[:100]}; ",
-            "_pending_tools": [{"tool_name": INTENT_TO_TOOL.get(status["intent"], "搜索商品"),
-                          "params": _offline_build_params(status)}],
-        }
+        if status["tool_call_records"]:
+            return {"is_finished": True, "step_count": new_step_count, "_pending_tools": [],
+                    "final_reply": _observed_reply(status) + " 在线规划暂不可用。"}
+        intent = status["intent"]
+        return {"is_finished": False, "step_count": new_step_count,
+                "error_message": f"规划暂不可用 {type(e).__name__}",
+                "_pending_tools": [{"tool_name": INTENT_TO_TOOL.get(intent, "搜索商品"),
+                                    "params": _offline_build_params(status)}]}
 
     if tool_call:
         return {"is_finished": False, "step_count": new_step_count, "_pending_tools": tool_call}
@@ -239,70 +239,77 @@ def _offline_build_params(status: ChatState) -> Dict[str, Any]:
 
 # ==================== 节点 3：执行工具 ====================
 def node_execute_tool(status: ChatState) -> Dict[str, Any]:
-    """真正去调工具。每个工具单独的 db 会话，用完就关。"""
-    pending_calls = status.get("_pending_tools") or []  # type: ignore[typeddict-item]
-    new_record = []
-    new_count = status["tool_call_count"]
-    candidate_products = status.get("candidate_products") or []
-
-    session = session_factory()
-    try:
-        for call in pending_calls:
-            tool_name = call.get("tool_name") or call.get("function", {}).get("name", "")
-            params = call.get("params") or {}
-            if not tool_name:
+    """批次共享预算。一次对话内同一商品已成功加购时不再重复写。"""
+    records = []
+    executed = status["tool_call_count"]
+    products = status.get("candidate_products") or []
+    done = {int(r["params"]["product_id"]) for r in status["tool_call_records"]
+            if r["tool_name"] == "add_to_cart" and json.loads(r["result"]).get("success")}
+    with session_factory() as session:
+        for call in status.get("_pending_tools") or []:
+            if executed >= AGENT_MAX_TOOL_CALLS:
+                break
+            if not isinstance(call, dict):
                 continue
-
-            result = execute_tool(session, tool_name, params, status["user_id"])
-            new_count += 1
-            new_record.append(
-                {
-                    # ★ 保存模型给的 call id，下一轮拼历史时要用它把 assistant.tool_calls
-                    #   和 role=tool 的返回结果配对。缺了 id 就只能伪造成自然语言对话，
-                    #   模型会误以为「这个工具还没调过」，于是重复调用同一个工具。
-                    "call_id": call.get("id") or f"call_{new_count}",
-                    "tool_name": tool_name,
-                    "params": params,
-                    # ★ 不能在这里截断字符串：一旦从中间切断，下游 json.loads 就解析失败，
-                    #   搜到的商品会被当成"没搜到"。工具返回都是小对象，全量存即可。
-                    "result": json.dumps(result, ensure_ascii=False, default=str),
-                }
-            )
-
-            # 搜索结果顺手存到候选商品，供最终回复用
-            if tool_name == "搜索商品" and isinstance(result, dict):
-                candidate_products = result.get("products", [])
-    finally:
-        session.close()
-
-    return {
-        "tool_call_records": new_record,
-        "tool_call_count": new_count,
-        "step_count": status["step_count"] + 1,
-        # ★ 用完必须清空，否则路由会一直判定"还有待执行的工具"，同一个工具被反复调用直到撞上限
-        "_pending_tools": [],
-        "candidate_products": candidate_products,
-        "error_message": status["error_message"],
-    }
+            name = call.get("tool_name") or (call.get("function") or {}).get("name")
+            params = call.get("params", {})
+            if not name or not isinstance(params, dict):
+                continue
+            if name == "add_to_cart":
+                try:
+                    pid = int(params.get("product_id") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if pid in done:
+                    continue
+            result = execute_tool(session, name, params, status["user_id"])
+            if name == "add_to_cart" and result.get("success"):
+                done.add(pid)
+            if name == "搜索商品":
+                products = result.get("products", [])
+            executed += 1
+            records.append({"call_id": call.get("id") or f"call_{executed}",
+                            "tool_name": name, "params": params,
+                            "result": json.dumps(result, ensure_ascii=False, default=str)})
+    return {"tool_call_records": records, "tool_call_count": executed,
+            "step_count": status["step_count"] + 1, "_pending_tools": [],
+            "candidate_products": products, "is_finished": not records}
 
 
-# ==================== 节点 4：生成回复 ====================
+def _stop_reason(status):
+    if status["tool_call_count"] >= AGENT_MAX_TOOL_CALLS:
+        return "工具调用上限"
+    if status["step_count"] + 3 > AGENT_MAX_STEPS:
+        return "步数上限"
+    return ""
+
+
+def _after_tool(status):
+    if status.get("is_finished") or _stop_reason(status):
+        return "generate_reply"
+    return "规划决策"
+
+
+def _observed_reply(status):
+    records = status["tool_call_records"]
+    if not records:
+        return "暂时没有可用的查询结果。"
+    last = records[-1]
+    observation = json.loads(last["result"])
+    intent = {v: k for k, v in INTENT_TO_TOOL.items()}.get(last["tool_name"], status["intent"])
+    return observation.get("prompt") or offline_reply(intent, observation)
+
+
 def node_generate_reply(status: ChatState) -> Dict[str, Any]:
-    """把结果组织成人话返回。已经有 最终回复 就不重复生成。"""
+    step = status["step_count"] + 1
     if status.get("final_reply"):
-        return {"is_finished": True}
-
-    # 离线模式：用模板拼
-    if not has_api_key:
-        last_observation: Dict[str, Any] = {}
-        if status["tool_call_records"]:
-            last_record = status["tool_call_records"][-1]
-            try:
-                last_observation = json.loads(last_record["result"])
-            except Exception:
-                last_observation = {"prompt": last_record["result"]}
-        reply = offline_reply(status["intent"], last_observation)
-        return {"final_reply": reply, "is_finished": True}
+        return {"is_finished": True, "step_count": step}
+    reason = _stop_reason(status)
+    if reason or not has_api_key or status["is_finished"] or status.get("error_message"):
+        answer = _observed_reply(status)
+        if reason:
+            answer += f" 已达到{reason}。"
+        return {"final_reply": answer, "is_finished": True, "step_count": step}
 
     # 在线模式：让大模型把工具结果组织成自然语言
     messages = [{"role": "system", "content": SYSTEM_PROMPT.format(user_id=status["user_id"])}]
@@ -326,12 +333,12 @@ def node_generate_reply(status: ChatState) -> Dict[str, Any]:
 
     try:
         text, _ = call_llm(messages, allowed_tools=False)
-        return {"final_reply": text or "抱歉，我没太理解，你能再说一遍吗？", "is_finished": True}
+        return {"final_reply": text or "抱歉，我没太理解，你能再说一遍吗？", "is_finished": True, "step_count": step}
     except Exception as e:
         return {
             "final_reply": "抱歉，我这边暂时出了点问题，请稍后再试。",
             "is_finished": True,
-            "error_message": status["error_message"] + f"生成回复失败：{str(e)[:100]}; ",
+            "step_count": step, "error_message": type(e).__name__,
         }
 
 
@@ -362,7 +369,7 @@ def build_workflow():
         {"execute_tool": "execute_tool", "generate_reply": "generate_reply"},
     )
     # ★ 这条回边就是 Agent 的"思考-行动"循环
-    graph.add_edge("execute_tool", "规划决策")
+    graph.add_conditional_edges("execute_tool", _after_tool, {"规划决策": "规划决策", "generate_reply": "generate_reply"})
     graph.add_edge("generate_reply", END)
 
     return graph.compile()

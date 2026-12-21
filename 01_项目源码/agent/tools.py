@@ -2,29 +2,35 @@
 """
 Agent 工具集
 -------------
-给大模型用的 4 个工具。大模型不能直接碰数据库，它只能"说要调哪个工具、传什么参数"，
+给大模型用的 5 个工具。大模型不能直接碰数据库，它只能"说要调哪个工具、传什么参数"，
 真正执行由这里的函数完成。
 
 这是 Agent 架构里最重要的安全边界：
     大模型只做决策 → 代码做执行 → 结果再回给大模型
 
-4 个工具：
+5 个工具：
 1. 搜索商品      按类目/价格/关键词检索商品
 2. 查商品详情    拿到某个商品的完整信息
 3. 查我的订单    看用户最近的订单状态
-4. 加入购物车    帮用户把商品加进购物车
+4. 查购物车      读取本人的购物车
+5. 加入购物车    帮用户把商品加进购物车
 
 ★ 每个工具都有参数校验和异常捕获，工具报错不会让整个对话崩掉，
   而是把错误信息作为"观察结果"回给大模型，让它自己决定下一步（这就是自愈）。
 """
 
 import json
+import logging
 from typing import Any, Dict, List
 
 from sqlalchemy.orm import Session
 
 from config import TOOL_RESULT_MAX_LEN
-from models import Product, CartItem, Order, OrderItem
+from models import Product, CartItem
+from services.cart import add_item, CartError
+from services.orders import recent_orders
+
+logger = logging.getLogger(__name__)
 
 
 # ==================== 工具清单（告诉大模型有哪些工具可用） ====================
@@ -158,7 +164,7 @@ def _rag_search_candidates(
     try:
         from rag.retriever import search_products as rag_search
     except Exception as e:  # sklearn 等依赖缺失时不能让搜索工具直接崩
-        print(f"[RAG] 检索模块不可用，降级关键词搜索：{e}")
+        logger.warning("检索模块不可用 error=%s", type(e).__name__)
         return None, "keyword"
 
     recall = min(max(count * RAG_RECALL_FACTOR, count), RAG_RECALL_MAX)
@@ -194,7 +200,7 @@ def _rag_search_candidates(
     products: List[Dict[str, Any]] = []
     for hit in hits:
         row = alive.get(hit.get("product_id"))
-        if row is None:
+        if row is None or (category and row.category != category):
             continue  # 索引里有、数据库里已下架或已删除
         if min_price is not None and float(row.price) < float(min_price):
             continue
@@ -277,20 +283,14 @@ def tool_get_my_orders(db: Session, params: Dict[str, Any], user_id: int) -> Dic
         return {"error": "未识别到用户身份"}
 
     count = min(int(params.get("count") or 5), 10)
-    orders = (
-        db.query(Order)
-        .filter(Order.user_id == user_id)
-        .order_by(Order.created_at.desc())
-        .limit(count)
-        .all()
-    )
+    orders = recent_orders(db, user_id, max(1, count))
 
     if not orders:
         return {"order_count": 0, "orders": [], "prompt": "该用户还没有订单"}
 
     rows = []
     for order in orders:
-        detail_item = db.query(OrderItem).filter(OrderItem.order_id == order.id).first()
+        detail_item = order.details[0] if order.details else None
         rows.append(
             {
                 "order_no": order.order_no,
@@ -357,31 +357,17 @@ def tool_get_my_cart(db: Session, params: Dict[str, Any], user_id: int) -> Dict[
 def tool_add_to_cart(db: Session, params: Dict[str, Any], user_id: int) -> Dict[str, Any]:
     if not user_id:
         return {"error": "未识别到用户身份，无法加购物车"}
-
-    product_id = int(params.get("product_id") or 0)
-    quantity = max(1, min(int(params.get("quantity") or 1), 99))
-
-    item = db.query(Product).filter(Product.id == product_id, Product.is_on_sale == 1).first()
-    if not item:
-        return {"error": f"商品 {product_id} 不存在或已下架"}
-    if item.stock < quantity:
-        return {"error": f"库存不足，{item.title} 只剩 {item.stock} 件"}
-
-    existing = (
-        db.query(CartItem)
-        .filter(CartItem.user_id == user_id, CartItem.product_id == product_id)
-        .first()
-    )
-    if existing:
-        existing.quantity = min(existing.quantity + quantity, 99)
-    else:
-        db.add(CartItem(user_id=user_id, product_id=product_id, quantity=quantity))
-    db.commit()
-
-    return {"success": True, "prompt": f"已把「{item.title}」加入购物车，数量 {quantity}"}
+    try:
+        product_id = int(params.get("product_id") or 0)
+        quantity = int(params.get("quantity", 1))
+        title = add_item(db, user_id, product_id, quantity)
+    except CartError as exc:
+        return {"error": str(exc)}
+    except (TypeError, ValueError):
+        return {"error": "商品编号或数量不正确"}
+    return {"success": True, "prompt": f"已把「{title}」加入购物车，数量 {quantity}"}
 
 
-# ==================== 统一调度器 ====================
 def execute_tool(
     db: Session, tool_name: str, params: Dict[str, Any], user_id: int
 ) -> Dict[str, Any]:
@@ -389,6 +375,8 @@ def execute_tool(
     根据大模型给出的工具名和参数，路由到对应函数执行。
     任何异常都被捕获成 {"错误": ...} 返回，不向上抛——让 Agent 能自己处理。
     """
+    if not isinstance(params, dict):
+        return {"error": "工具参数格式错误"}
     try:
         if tool_name == "搜索商品":
             result = tool_search_products(db, params)
@@ -403,10 +391,15 @@ def execute_tool(
         else:
             return {"error": f"未知工具：{tool_name}，可用工具为：搜索商品 / 查商品详情 / 查我的订单 / 查购物车 / 加入购物车"}
     except Exception as e:
-        return {"error": f"工具执行异常：{type(e).__name__}: {str(e)[:200]}"}
+        logger.warning("工具执行异常 error=%s", type(e).__name__)
+        return {"error": "工具暂不可用，请稍后重试"}
 
-    # 控制返回长度，防止塞爆上下文
-    text = json.dumps(result, ensure_ascii=False)
-    if len(text) > TOOL_RESULT_MAX_LEN:
-        result = {"prompt": "结果过长已截断", "prefix": text[:TOOL_RESULT_MAX_LEN]}
+    if len(json.dumps(result, ensure_ascii=False)) > TOOL_RESULT_MAX_LEN:
+        result = dict(result, truncated=True)
+        for field in ("products", "orders", "items"):
+            if isinstance(result.get(field), list):
+                while result[field] and len(json.dumps(result, ensure_ascii=False)) > TOOL_RESULT_MAX_LEN:
+                    result[field].pop()
+        if len(json.dumps(result, ensure_ascii=False)) > TOOL_RESULT_MAX_LEN:
+            result = {"prompt": "结果过长，请缩小查询范围", "truncated": True}
     return result

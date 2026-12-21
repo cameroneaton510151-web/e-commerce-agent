@@ -1,23 +1,6 @@
-# -*- coding: utf-8 -*-
-"""
-商品知识库 RAG —— 索引构建
-============================
-把数据库里的商品，转成可以检索的向量索引。
-
-构建流程：
-1. 从数据库读出所有在售商品
-2. 把 标题 + 类目 + 品牌 + 卖点 拼成一段"商品文档"
-3. 用 TF-IDF 把每段文档转成向量（sklearn 的 TfidfVectorizer，中文用字符级 n-gram）
-4. 存成 pkl 文件到 03_数据 目录
-
-★ 中文分词说明：没用 jieba，是因为 jieba 对商品短文本反而会切碎品牌名。
-  这里用 analyzer='char_wb' + ngram_range=(2,3)，按字切 2~3 字组合，
-  对"降噪""蓝牙""机械键盘"这类中文短词效果更稳，而且零额外依赖。
-
-什么时候要重建索引：商品数据变了之后。跑一次这个文件就行。
-"""
-
-import pickle
+"""从在售商品构建 JSON 快照。检索进程首次读取时生成 TF-IDF 矩阵。"""
+import json
+import tempfile
 import sys
 from pathlib import Path
 
@@ -27,9 +10,14 @@ SRC_DIR = CURRENT_DIR.parent
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from config import PROJECT_ROOT  # noqa: E402
+from config import RAG_INDEX_PATH as index_file  # noqa: E402
 
-index_file = PROJECT_ROOT / "03_数据" / "商品检索索引.pkl"
+
+def vectorize(documents):
+    from sklearn.feature_extraction.text import TfidfVectorizer
+    vectorizer = TfidfVectorizer(analyzer="char_wb", ngram_range=(2, 3), min_df=1, max_features=5000)
+    matrix = vectorizer.fit_transform(documents)
+    return vectorizer, matrix
 
 
 def build_product_docs(item) -> str:
@@ -46,8 +34,6 @@ def build_product_docs(item) -> str:
 
 def build_index(verbose: bool = True) -> bool:
     """从数据库读商品，构建 TF-IDF 索引并落盘"""
-    from sklearn.feature_extraction.text import TfidfVectorizer
-
     from db import session_factory
     from models import Product
 
@@ -74,26 +60,17 @@ def build_index(verbose: bool = True) -> bool:
                 }
             )
 
-        # 字符级 2~3 gram：适合中文短文本，不依赖分词库
-        vectorizer = TfidfVectorizer(
-            analyzer="char_wb",
-            ngram_range=(2, 3),
-            min_df=1,
-            max_features=5000,
-        )
-        matrix = vectorizer.fit_transform(document_list)
-
+        vectorizer, _ = vectorize(document_list)
+        snapshot = {"format": 1, "documents": document_list, "Product": product_data,
+                    "vocab_size": len(vectorizer.vocabulary_)}
         index_file.parent.mkdir(parents=True, exist_ok=True)
-        with open(index_file, "wb") as f:
-            pickle.dump(
-                {
-                    "vectorizer": vectorizer,
-                    "matrix": matrix,
-                    "Product": product_data,
-                    "vocab_size": len(vectorizer.vocabulary_),
-                },
-                f,
-            )
+        with tempfile.NamedTemporaryFile(dir=index_file.parent, delete=False) as handle:
+            tmp = Path(handle.name)
+        try:
+            tmp.write_text(json.dumps(snapshot, ensure_ascii=False, allow_nan=False), encoding="utf-8")
+            tmp.replace(index_file)
+        finally:
+            tmp.unlink(missing_ok=True)
 
         if verbose:
             print(f"[建索引] 成功：{len(product_data)} 个商品，词表 {len(vectorizer.vocabulary_)} 维")
@@ -110,8 +87,7 @@ def show_index_summary():
         print("[索引概况] 索引文件不存在，需要先运行建索引")
         return
 
-    with open(index_file, "rb") as f:
-        index = pickle.load(f)
+    index = json.loads(index_file.read_text(encoding="utf-8"))
     print(f"[索引概况] 商品数：{len(index['Product'])}")
     print(f"[索引概况] 词表维度：{index.get('vocab_size', '未知')}")
     print(f"[索引概况] 文件大小：{index_file.stat().st_size / 1024:.1f} KB")

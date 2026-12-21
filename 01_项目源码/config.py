@@ -1,47 +1,21 @@
-# -*- coding: utf-8 -*-
-"""
-全局配置
---------- 所有需要你手动改的地方，都在这个文件里 ----------------
-
-改三个地方就够了：
-1. 数据库：默认连本地 MySQL（绿色版，端口 3307），用户名 root，密码空
-2. Redis ：默认连本地 Redis（绿色版，端口 6380）
-3. 大模型：醒来后把 API Key 填到「大模型Key」这一行
-
-也可以用环境变量覆盖，不用改文件。
-"""
-
+"""运行时配置，离线演示与回归显式跳过 .env。"""
 import os
 from pathlib import Path
+from urllib.parse import quote
 
-# 项目根目录（01_项目源码 的上一层）
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-
-# ==================== 本地 .env 加载 ====================
-# 需要改配置时不用动代码：把项目根目录的 .env.example 复制成 .env，改里面的值即可。
-# 找不到 .env 或没装 python-dotenv 时静默跳过，全部走下面的默认值，
-# 保证「刚 clone 下来什么都不配」也能直接跑起来。
 _ENV_FILE = PROJECT_ROOT / ".env"
-try:
+DOTENV_LOADED = False
+if os.getenv("SHOP_IGNORE_DOTENV") != "1" and _ENV_FILE.is_file():
     from dotenv import load_dotenv
+    DOTENV_LOADED = load_dotenv(_ENV_FILE, override=False)
 
-    # override=False：已经存在的系统环境变量优先，方便临时用命令行覆盖
-    load_dotenv(_ENV_FILE, override=False)
-    DOTENV_LOADED = _ENV_FILE.is_file()
-except ImportError:
-    DOTENV_LOADED = False
-
-# ==================== 数据库 ====================
-# 绿色版 MySQL 我们统一用 3307 端口，避免和你系统上可能已有的 3306 冲突
-MYSQL_URL = os.getenv(
-    "DB_URL",
-    "mysql+pymysql://root:@127.0.0.1:3307/dianshang?charset=utf8mb4",
+_mysql_password = os.getenv("MYSQL_PASSWORD", "")
+MYSQL_URL = os.getenv("DB_URL") or (
+    "mysql+pymysql://shop_app:" + quote(_mysql_password, safe="")
+    + "@" + os.getenv("MYSQL_HOST", "127.0.0.1") + ":" + os.getenv("MYSQL_PORT", "3307")
+    + "/dianshang?charset=utf8mb4"
 )
-
-# 备用方案：MySQL 没装/没起来时，用 SQLite 零依赖跑通全流程
-# 默认用项目里的正式库；设置环境变量 SQLITE_PATH 可指向另一个库文件，
-# 自动化测试（02_测试与压测\http_e2e.py）就是靠它把数据写到独立的临时库，
-# 避免端到端测试污染正式数据。不设该变量时行为与原来完全一致。
 _SQLITE_PATH = os.getenv("SQLITE_PATH", "").strip()
 if _SQLITE_PATH:
     SQLITE_URL = f"sqlite:///{Path(_SQLITE_PATH).resolve().as_posix()}"
@@ -61,17 +35,12 @@ current_db_url = SQLITE_URL if DB_BACKEND == "sqlite" else MYSQL_URL
 # 绿色版 Redis 用 6380 端口
 REDIS_URL = os.getenv("REDIS_URL", "redis://127.0.0.1:6380/0")
 
-# ==================== 大模型（云端 API） ====================
-# ★★★ 只需改 API Key 这一处 ★★★
-# 默认接智谱 AI 的 GLM-5.3-Flash：免费档、支持 Function Calling、
-# OpenAI 兼容协议，手机号注册即可拿到 Key，不绑卡。
-#   注册：https://open.bigmodel.cn  →  右上角「API Keys」→ 新建
-#   把 Key 粘到下面 LLM_API_KEY（或用 .env 里的 LLM_API_KEY）
-# 想换别家（DeepSeek / 通义千问 / Kimi 等）只要改下面三个默认值或对应环境变量即可，
-# 因为它们都是 OpenAI 兼容协议，代码无需改动。
+REDIS_REQUIRED = os.getenv("REDIS_REQUIRED", "false").lower() in ("true", "1", "yes", "on")
+PRODUCT_CACHE_PREFIX = os.getenv("PRODUCT_CACHE_PREFIX", "product:")
+RAG_INDEX_PATH = Path(os.getenv("RAG_INDEX_PATH") or PROJECT_ROOT / "03_数据" / "商品检索索引.json")
+
 LLM_BASE_URL = os.getenv("LLM_BASE_URL", "https://open.bigmodel.cn/api/paas/v4")
-LLM_API_KEY = os.getenv("LLM_API_KEY", "请在这里填写你的API-Key")
-# 备选：glm-4-flash（128K 上下文，单轮往返与本模型基本持平，但高并发吞吐明显偏低——8/16 并发仅 0.771 / 1.337 QPS）
+LLM_API_KEY = os.getenv("LLM_API_KEY", "").strip()
 LLM_MODEL_NAME = os.getenv("LLM_MODEL", "glm-5.3-flash")
 
 # 判断 Key 是否已填写（没填时 Agent 会走「离线演示模式」，不报错）
@@ -152,7 +121,7 @@ AUTH_DEMO_LOGIN_ENABLED = os.getenv("AUTH_DEMO_LOGIN_ENABLED", "").strip().lower
     "true",
     "yes",
     "on",
-) or AUTH_BFF_ENABLED
+) and AUTH_BFF_ENABLED
 # Cookie 名与属性。SameSite=lax：跨站发起的 POST 不带 Cookie，
 # 天然挡住大部分 CSRF；HttpOnly 让 JS 读不到，避免 XSS 直接偷走身份。
 AUTH_COOKIE_NAME = os.getenv("AUTH_COOKIE_NAME", "demo_session").strip() or "demo_session"
@@ -187,7 +156,7 @@ LOG_BACKUP_COUNT = int(os.getenv("LOG_BACKUP_COUNT", "5") or 5)
 # 外部改 cron 不用重启 beat）；想退回 Celery 官方行为时设成
 # celery.beat:PersistentScheduler 即可。
 CELERY_BEAT_SCHEDULER = os.getenv("CELERY_BEAT_SCHEDULER", "").strip() or (
-    "celery.contrib.redis_beat:RedisScheduler"
+    "celery_patch.redis_beat:RedisScheduler"
 )
 # RedisScheduler 在 Redis 里的命名空间前缀，多套环境共用一个 Redis 时必须区分
 CELERY_BEAT_NAMESPACE = os.getenv("CELERY_BEAT_NAMESPACE", "").strip() or "celerybeat"

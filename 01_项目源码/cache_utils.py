@@ -13,12 +13,23 @@
 分布式锁也只在单进程内有效。所以降级只是「让开发不被阻塞」，不是「替代 Redis」。
 """
 
+import json
+import logging
+import config
 import threading
 import time
 import uuid
 from typing import Any, Dict, Optional, Tuple
 
-from config import REDIS_URL
+from config import REDIS_URL, PRODUCT_CACHE_PREFIX
+
+logger = logging.getLogger(__name__)
+
+
+def product_key(product_id: int) -> str:
+    return f"{PRODUCT_CACHE_PREFIX}{product_id}"
+
+
 
 # ==================== 降级用的进程内存储 ====================
 _local_store: Dict[str, Tuple[Any, float]] = {}  # 键 -> (值, 过期时间戳)
@@ -70,41 +81,38 @@ def get_cache_stats() -> Dict[str, Any]:
 
 # ==================== Redis 客户端（懒加载单例） ====================
 _redis_client: Optional[Any] = None
-_conn_attempted = False      # 只尝试连一次，避免每次都卡 1 秒超时
 _conn_mode = "未初始化"
+_connect_guard = threading.Lock()
+_next_retry = 0.0
 
 
 def _get_redis():
-    """返回 Redis 客户端；连不上返回 None（触发降级）"""
-    global _redis_client, _conn_attempted, _conn_mode
-
-    if _conn_attempted:
+    """冷启动串行连接，临时失败后限频重试。"""
+    global _redis_client, _conn_mode, _next_retry
+    if _redis_client is not None:
         return _redis_client
-
-    _conn_attempted = True
-    try:
-        import redis
-
-        # socket_connect_timeout 设小一点：连不上要快速失败，不能让接口卡住
-        client = redis.from_url(
-            REDIS_URL,
-            socket_connect_timeout=1,
-            socket_timeout=2,
-            decode_responses=False,  # 存的是 pickle，不解码
-            # 显式用 RESP2：本地 Redis 5.0 不支持 RESP3 的 HELLO 握手，
-            # 不写这一行会每次连接都打一条 fallback 警告
-            protocol=2,
-        )
-        client.ping()
-        _redis_client = client
-        _conn_mode = "Redis"
-        print(f"[缓存] 已连接 Redis：{REDIS_URL}")
-    except Exception as e:
-        _redis_client = None
+    if not REDIS_URL:
         _conn_mode = "进程内字典（降级）"
-        print(f"[缓存] Redis 不可用，降级为进程内字典：{type(e).__name__}")
-
-    return _redis_client
+        return None
+    with _connect_guard:
+        if _redis_client is not None or time.monotonic() < _next_retry:
+            return _redis_client
+        try:
+            import redis
+            from redis.backoff import NoBackoff
+            from redis.retry import Retry
+            client = redis.from_url(REDIS_URL, socket_connect_timeout=1, socket_timeout=2,
+                                    decode_responses=False, protocol=2,
+                                    retry=Retry(NoBackoff(), 0))
+            client.ping()
+            _redis_client = client
+            _conn_mode = "Redis"
+            logger.info("Redis 已连接")
+        except Exception as exc:
+            _next_retry = time.monotonic() + 10
+            _conn_mode = "进程内字典（降级）"
+            logger.warning("Redis 不可用 error=%s", type(exc).__name__)
+        return _redis_client
 
 
 def current_cache_mode() -> str:
@@ -121,12 +129,11 @@ def write_value(key: str, value: Any, ttl_seconds: int = 300) -> bool:
 
     if client is not None:
         try:
-            import pickle
-
-            client.setex(key, ttl_seconds, pickle.dumps(value))
+            client.setex(key, ttl_seconds, json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8"))
             return True
-        except Exception as e:
-            print(f"[缓存] Redis 写入失败，改走本地：{e}")
+        except Exception as exc:
+            logger.warning("缓存写入失败 error=%s", type(exc).__name__)
+            return False
 
     with _local_store_lock:
         _local_store[key] = (value, time.time() + ttl_seconds)
@@ -157,9 +164,11 @@ def set_if_absent(key: str, ttl_seconds: int = 300) -> Optional[bool]:
             # 拆成 get 再 set 会在并发下双双通过，防重放就形同虚设。
             return bool(client.set(key, b"1", nx=True, ex=ttl_seconds))
         except Exception as e:
-            print(f"[缓存] Redis 判重写入失败，改走本地：{e}")
+            logger.warning("缓存判重失败 error=%s", type(e).__name__)
             return None
 
+    if config.REDIS_REQUIRED:
+        return None
     with _local_store_lock:
         entry = _local_store.get(key)
         if entry and time.time() <= entry[1]:
@@ -174,16 +183,15 @@ def read_value(key: str) -> Any:
 
     if client is not None:
         try:
-            import pickle
-
             raw = client.get(key)
             if raw is not None:
+                value = json.loads(raw)
                 _bump("hits")
-                return pickle.loads(raw)
-            _bump("misses")
-            return None
-        except Exception as e:
-            print(f"[缓存] Redis 读取失败，改走本地：{e}")
+                return value
+        except Exception as exc:
+            logger.warning("缓存不可用 error=%s", type(exc).__name__)
+        _bump("misses")
+        return None
 
     with _local_store_lock:
         entry = _local_store.get(key)
@@ -209,7 +217,7 @@ def delete(key: str) -> bool:
             client.delete(key)
             return True
         except Exception:
-            pass
+            return False
 
     with _local_store_lock:
         _local_store.pop(key, None)
@@ -266,7 +274,7 @@ def _acquire_once(lock_name: str, ttl_seconds: int):
             # 命令本身失败（连接断了 / 权限不对）：不再继续重试，退回下面的进程内锁，
             # 保证业务不至于全面停摆；同时打上降级标记，让状态接口把这件事说出来。
             _lock_degraded = True
-            print(f"[缓存] Redis 加锁异常，退回进程内锁：{type(e).__name__}: {e}")
+            print(f"[缓存] Redis 加锁异常，退回进程内锁：{type(e).__name__}")
 
     # 降级：进程内字典。只在单进程内有效，跨进程无能为力（下面 lock_state 会说明）
     with _local_store_lock:
@@ -278,15 +286,14 @@ def _acquire_once(lock_name: str, ttl_seconds: int):
     return None
 
 
-def try_lock_owned(lock_name: str, ttl_seconds: int = 10) -> Optional[str]:
-    """抢锁但不等待，成功返回持有者 token（调用方要留着它去释放 / 续期），失败返回 None。
-
-    需要「拿到锁就立刻做决策」的场景用这个（例如定时任务：抢不到就本轮跳过，
-    绝不能在等待窗口里干等，否则 beat 的下一轮又压进来了）。
-    """
-    token = _acquire_once(lock_name, ttl_seconds)
-    _bump("lock_acquired" if token else "lock_failed")
-    return token
+def try_lock_owned(lock_name: str, ttl_seconds: int = 10, wait_seconds: float = 0) -> Optional[str]:
+    deadline = time.monotonic() + max(0, wait_seconds)
+    while True:
+        token = _acquire_once(lock_name, ttl_seconds)
+        if token or time.monotonic() >= deadline:
+            _bump("lock_acquired" if token else "lock_failed")
+            return token
+        time.sleep(0.03)
 
 
 def refresh_lock(lock_name: str, token: str, ttl_seconds: int = 10) -> bool:
@@ -307,7 +314,7 @@ def refresh_lock(lock_name: str, token: str, ttl_seconds: int = 10) -> bool:
         except Exception as e:
             global _lock_degraded
             _lock_degraded = True
-            print(f"[缓存] Redis 锁续期异常，退回进程内续期：{type(e).__name__}: {e}")
+            print(f"[缓存] Redis 锁续期异常，退回进程内续期：{type(e).__name__}")
             with _local_store_lock:
                 if _local_lock_tokens.get(lock_name) != token:
                     return False
@@ -338,7 +345,7 @@ def release_lock_owned(lock_name: str, token: str) -> bool:
         except Exception as e:
             global _lock_degraded
             _lock_degraded = True
-            print(f"[缓存] Redis 释放锁异常，退回进程内释放：{type(e).__name__}: {e}")
+            print(f"[缓存] Redis 释放锁异常，退回进程内释放：{type(e).__name__}")
             with _local_store_lock:
                 matched = _local_lock_tokens.get(lock_name) == token
                 if matched:
@@ -393,7 +400,7 @@ def lock_state(lock_name: str) -> Dict[str, Any]:
                 "local_held": held_local,
                 "ttl_seconds": None,
                 "degraded": True,
-                "error": f"{type(e).__name__}: {str(e)[:160]}",
+                "error": type(e).__name__,
             }
 
     with _local_store_lock:

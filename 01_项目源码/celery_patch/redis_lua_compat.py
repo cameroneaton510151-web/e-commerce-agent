@@ -37,7 +37,7 @@ kombu 5.7.0 的 ``REFRESH_BINDING`` 脚本里用了::
 用法
 ----
 在创建 Celery 应用之前导入本模块即可（``01_项目源码/tasks/celery_app.py``
-顶部已加入 ``import celery.contrib.redis_lua_compat``）。
+顶部已加入 ``import celery_patch.redis_lua_compat``）。
 
 幂等性：重复导入无副作用；若将来 kombu 升级自行修复了该脚本，本模块检测
 不到 ``'GT'`` 会直接跳过，不做改写。三类补丁各自带独立幂等标记，
@@ -119,7 +119,7 @@ def _patch_resp2_protocol():
     * A. ``Channel._connparams``：broker 侧（收发消息、pidbox、pubsub 全覆盖）
     * B. ``RedisBackend.__init__``：结果后端（``AsyncResult.get`` 那条路）
 
-    项目里 ``cache_utils.py`` 与 ``celery/contrib/redis_beat.py`` 是直接
+    项目里 ``cache_utils.py`` 与 ``celery_patch/redis_beat.py`` 是直接
     ``Redis.from_url(..., protocol=2)``，不经这两条路，无需再处理。
 
     幂等：两处都打标记，重复调用直接跳过（模块在 worker / beat / web 进程里

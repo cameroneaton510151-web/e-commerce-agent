@@ -15,6 +15,7 @@ BFF 鉴权中间件（auth_bff.py）测试
 """
 
 import os
+import secrets
 import sys
 import tempfile
 from pathlib import Path
@@ -31,7 +32,7 @@ import auth  # noqa: E402
 import config  # noqa: E402
 
 
-SECRET = "bff-test-secret"
+SECRET = secrets.token_hex(32)
 COOKIE = None  # 运行期从 config 读，避免和 config 里的默认值写重
 
 

@@ -422,6 +422,25 @@ class TestCancelSingleOrderTask:
         assert fresh.status == OrderStatus.CANCELLED
         assert fresh.cancel_reason == CancelReason.ADMIN
 
+    def test_refund_failure_rolls_back_without_returning_diagnostics(self, session, monkeypatch, capsys):
+        from models import Order
+        from tasks import cancel_timeout_orders
+        user = _seed_user(session)
+        product = _seed_product(session)
+        number = _make_order(session, product, quantity=1, expire_in_seconds=1800, user_id=user.id).order_no
+
+        def unavailable(*args, **kwargs):
+            raise RuntimeError("synthetic-refund-detail")
+
+        monkeypatch.setattr(cancel_timeout_orders, "_refund_stock", unavailable)
+        result = self._call(number)
+        assert result["success"] is False
+        captured = capsys.readouterr()
+        assert "synthetic-refund-detail" not in str(result) + captured.out + captured.err
+        session.rollback()
+        assert session.query(Order).filter_by(order_no=number).one().status == OrderStatus.PENDING
+        assert _count_refund_logs(session, number) == 0
+
     def test_reject_already_paid_order(self, session):
         user = _seed_user(session)
         product = _seed_product(session)

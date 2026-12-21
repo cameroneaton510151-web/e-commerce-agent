@@ -19,7 +19,7 @@ import time
 
 import redis
 
-from celery.contrib.traced_task import TracedTask
+from celery_patch.traced_task import TracedTask
 from tasks.celery_app import celery_app
 
 __all__ = ('ping', 'flaky', 'always_fail', 'idempotent_only', 'slow')

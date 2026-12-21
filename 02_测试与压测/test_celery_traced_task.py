@@ -16,12 +16,11 @@ TracedTask 分支专项测试
     python -m pytest 02_测试与压测\\test_celery_traced_task.py -v
 """
 
-import socket
 import uuid
 
 import pytest
 from celery import Celery
-from celery.contrib.traced_task import TracedTask
+from celery_patch.traced_task import TracedTask
 from celery.exceptions import Ignore, Retry
 
 
@@ -303,7 +302,7 @@ class TestFailureBranch:
             task()
 
         failure = [e for e in trace_events if e.get("status") == "failure"][0]
-        assert len(failure["exception_message"]) <= 500
+        assert failure["exception_message"] == "任务执行失败"
         assert len(failure["traceback"]) <= 2000
 
     def test_hook_exception_does_not_mask_business_error(self, trace_events):
@@ -478,16 +477,7 @@ class TestIdempotentBranch:
 
 
 # ==================== 6. 真实 Redis 连通性（可选） ====================
-def _redis_available(host="127.0.0.1", port=6380, timeout=0.3):
-    """绿色版 Redis 跑在 6380；连不上就跳过，不让测试依赖本机环境。"""
-    try:
-        with socket.create_connection((host, port), timeout=timeout):
-            return True
-    except OSError:
-        return False
-
-
-@pytest.mark.skipif(not _redis_available(), reason="本机 6380 没有 Redis，跳过真实 SET NX 验证")
+@pytest.mark.skipif(not __import__("os").getenv("TEST_REDIS_URL"), reason="需要独立 Redis")
 class TestRealRedis:
 
     def test_real_set_nx_ex(self, idem_task):

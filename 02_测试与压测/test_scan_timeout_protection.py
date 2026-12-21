@@ -126,18 +126,14 @@ def _unique(prefix=""):
 
 
 def _mysql_probe_engine():
-    """按生产配置新建一个 MySQL engine，并挂上与 db.py 完全相同的连接上限回调。
-
-    不直接用 ``db.engine`` 的原因：``test_auth.py`` 在导入期会把
-    ``DB_BACKEND`` 钉成 sqlite（防止误连正式库），整包回归时 db.engine
-    就是 sqlite 方言。真机校验不能因此被 skip 掉，否则「保护真的生效」这条
-    证据在回归里永远缺失。
-    """
+    import os
     import db
+    from isolated_db import local_mysql_url
 
-    engine = create_engine(
-        config.MYSQL_URL, pool_pre_ping=True, pool_size=1, max_overflow=2
-    )
+    if not os.getenv("TEST_MYSQL_URL"):
+        pytest.skip("MySQL 语法校验需要独立的 TEST_MYSQL_URL")
+    url = local_mysql_url(os.environ["TEST_MYSQL_URL"])
+    engine = create_engine(url, pool_pre_ping=True, pool_size=1, max_overflow=2)
     event.listen(engine, "connect", db._on_connect)
     return engine
 
@@ -442,7 +438,9 @@ class TestStallObservability:
             "应判定上一轮仍在跑：%r" % (result,)
         )
         assert result.get("skip_reason") in ("lock_held", "marker_fresh"), result
-        assert result.get("lock_backend") == "Redis", result
+        import os
+        expected = "Redis" if os.getenv("TEST_REDIS_URL") else "进程内字典（降级）"
+        assert result.get("lock_backend") == expected, result
         assert result["processed_count"] == 0
         assert result.get("overlap") is True
         assert result.get("previous_run_id") == "aliverun001"
@@ -451,11 +449,14 @@ class TestStallObservability:
         assert _stock_of(session, product.id) == 98
         assert _refund_logs(session, order.order_no) == []
 
-    def test_stalled_previous_run_is_recorded_then_taken_over(self, session, scan_env):
+    def test_stalled_previous_run_is_recorded_then_taken_over(self, session, scan_env, monkeypatch):
         """上一轮心跳停了很久 → 判定卡死：先留证据，再由本轮接管。"""
         product = _seed_product(session)
         order = _make_order(session, product, quantity=2)
         _write_marker(scan_env, state="running", heartbeat_age_seconds=600, run_id="deadrun0001")
+        from tasks import scan_guard
+        messages = []
+        monkeypatch.setattr(scan_guard.logger, "error", messages.append)
 
         result = _run_scan()
 
@@ -471,6 +472,8 @@ class TestStallObservability:
         assert stalled["previous"]["run_id"] == "deadrun0001"
         assert stalled["marker_age_seconds"] >= 590
         assert stalled["previous"]["current_order_no"] == "PREVORDER001"
+        assert any("scan.previous_run_stalled" in msg for msg in messages)
+        assert all("PREVORDER001" not in msg for msg in messages)
 
     def test_budget_exceeded_stops_scan_and_leaves_evidence(self, session, scan_env, monkeypatch):
         """单轮预算耗尽：不再开始新订单，返回 aborted 并落证据，绝不跨 beat 周期。"""
@@ -653,7 +656,7 @@ class TestDbGuards:
 
     def test_real_mysql_accepts_skip_locked(self):
         """真 MySQL 必须接受 FOR UPDATE SKIP LOCKED（MySQL 8 才有；语法不被支持就是硬伤）。"""
-        import models
+        import uuid
 
         engine = _mysql_probe_engine()
         try:
@@ -661,9 +664,9 @@ class TestDbGuards:
         except Exception as exc:  # pragma: no cover
             pytest.skip("MySQL 不可达，跳过语法校验：%s" % exc)
         try:
-            table = conn.dialect.identifier_preparer.quote(models.Order.__tablename__)
+            table = "probe_" + uuid.uuid4().hex
             with conn.begin():
-                # WHERE 1=0 不锁任何行，只验证语法被服务端接受
+                conn.execute(text("CREATE TEMPORARY TABLE %s (id BIGINT PRIMARY KEY)" % table))
                 rows = conn.execute(
                     text("SELECT id FROM %s WHERE 1 = 0 FOR UPDATE SKIP LOCKED" % table)
                 ).fetchall()
@@ -714,6 +717,9 @@ class TestQueueBackpressure:
         except Exception:  # pragma: no cover
             pytest.skip("未安装 redis 客户端")
 
+        import os
+        if not os.getenv("TEST_REDIS_URL"):
+            pytest.skip("需要独立 Redis")
         from config import REDIS_URL
         from tasks.celery_app import SCAN_TASK_EXPIRES_SECONDS, celery_app
 
@@ -727,7 +733,7 @@ class TestQueueBackpressure:
         old_ns = celery_app.conf.redis_beat_namespace
         monkeypatch.setattr(celery_app.conf, "redis_beat_namespace", namespace, raising=False)
         try:
-            from celery.contrib.redis_beat import RedisScheduler
+            from celery_patch.redis_beat import RedisScheduler
 
             scheduler = RedisScheduler(app=celery_app)
             remote = scheduler.list_entries()

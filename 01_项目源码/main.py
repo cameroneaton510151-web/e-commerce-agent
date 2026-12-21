@@ -17,6 +17,8 @@
 """
 
 import time
+import traceback
+from datetime import datetime
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -43,7 +45,7 @@ SLOW_REQUEST_MS = 1000
 @asynccontextmanager
 async def app_lifespan(app: FastAPI):
     """启动时做的事：建表（开发阶段自动建，生产应该用迁移工具）"""
-    db_desc = config.current_db_url.split("@")[-1] if "@" in config.current_db_url else config.current_db_url
+    db_desc = config.DB_BACKEND
     logger.info("=" * 60)
     logger.info("电商项目启动中...")
     logger.info("数据库：%s", db_desc)
@@ -114,15 +116,19 @@ app.add_middleware(AuthBffMiddleware)
 @app.middleware("http")
 async def record_elapsed(request: Request, call_next):
     start = time.time()
-    response = await call_next(request)
+    try:
+        response = await call_next(request)
+    except Exception as exc:
+        response = await global_exception(request, exc)
     elapsed_ms = int((time.time() - start) * 1000)
     response.headers["X-Elapsed-Ms"] = str(elapsed_ms)
     # 每个响应都带上版本：出问题时随便抓一个请求就能知道对端跑的是哪一版，
     # 不用登机器翻目录（多实例/多环境时这一点尤其省事）
     response.headers["X-App-Version"] = config.APP_VERSION
+    response.headers["X-Server-Utc-Offset"] = datetime.now().astimezone().strftime("%z")
 
     # 静态资源不记，否则前端每刷一次就是几十条噪音
-    path = request.url.path
+    path = getattr(request.scope.get("route"), "path", "/未匹配")
     if not path.startswith("/ui"):
         if elapsed_ms >= SLOW_REQUEST_MS:
             logger.warning("慢请求 %s %s -> %s 耗时 %dms",
@@ -135,11 +141,13 @@ async def record_elapsed(request: Request, call_next):
 # ---------- 统一异常兜底 ----------
 @app.exception_handler(Exception)
 async def global_exception(request: Request, exc: Exception):
-    # 兜底分支必须留完整堆栈，否则线上只剩一句「服务器内部错误」
-    logger.exception("未捕获异常 %s %s：%s", request.method, request.url.path, exc)
+    frames = traceback.extract_tb(exc.__traceback__)
+    location = f"{Path(frames[-1].filename).name}:{frames[-1].lineno}" if frames else "-"
+    logger.error("未捕获异常 method=%s route=%s error=%s location=%s", request.method,
+                 getattr(request.scope.get("route"), "path", "-"), type(exc).__name__, location)
     return JSONResponse(
         status_code=500,
-        content={"code": 500, "message": f"服务器内部错误：{exc}", "data": None},
+        content={"code": 500, "message": "服务器内部错误，请稍后再试", "data": None},
     )
 
 
@@ -176,10 +184,29 @@ try:
     app.include_router(agent_router)
     logger.info("[启动] 智能导购 Agent 已挂载")
 except Exception as e:
-    logger.warning("[启动] 智能导购 Agent 未挂载：%s", e)
+    logger.warning("[启动] 智能导购 Agent 未挂载：%s", type(e).__name__)
 
 
 # ---------- 健康检查 ----------
+@app.get("/ready", tags=["system"], summary="readiness")
+def readiness():
+    from sqlalchemy import select
+    from db import engine, Base
+
+    try:
+        with engine.connect() as conn:
+            for table in Base.metadata.sorted_tables:
+                conn.execute(select(table).limit(0))
+        if config.REDIS_REQUIRED:
+            client = cache_utils._get_redis()
+            if client is None or not client.ping():
+                raise RuntimeError("required cache unavailable")
+    except Exception as exc:
+        logger.warning("服务未就绪 error=%s", type(exc).__name__)
+        return JSONResponse(status_code=503, content={"code": 503, "message": "not ready"})
+    return {"code": 0, "message": "ready"}
+
+
 @app.get("/health", tags=["system"], summary="health_check")
 def health_check():
     """返回各依赖组件的状态，用于排查问题"""
@@ -205,7 +232,7 @@ def health_check():
             conn.execute(text("SELECT 1"))
         status["database"] = ComponentStatus.OK
     except Exception as e:
-        status["database"] = f"{ComponentStatus.ERROR}: {str(e)[:80]}"
+        status["database"] = ComponentStatus.ERROR
 
     # 异步扫描链路摘要：只看关键几项，细节在 /api/scan/status
     try:
@@ -219,11 +246,11 @@ def health_check():
             "lock_backend": (scan.get("lock") or {}).get("backend"),
             "lock_held": (scan.get("lock") or {}).get("held"),
             "degraded": scan.get("degraded"),
-            "degraded_reasons": scan.get("degraded_reasons"),
+            "degraded_reasons": [str(r).split(":", 1)[0] for r in scan.get("degraded_reasons") or []],
         }
     except Exception as e:
         # 扫描状态读不出来不影响交易主链路，但必须在 /health 里说清楚
-        status["scan_task"] = f"{ComponentStatus.ERROR}: {str(e)[:80]}"
+        status["scan_task"] = ComponentStatus.ERROR
 
     return {"code": 0, "message": "ok", "data": status}
 

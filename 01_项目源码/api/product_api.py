@@ -9,6 +9,7 @@ GET /api/products/{id}       商品详情（走 Redis 缓存）
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import ValidationError
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
@@ -56,10 +57,16 @@ def list_products(
 @router.get("/{product_id}", response_model=ProductBrief, summary="product_detail")
 def get_product_detail(product_id: int, db: Session = Depends(get_db)):
     # 先查缓存
-    cache_key = f"product:{product_id}"
+    cache_key = cache_utils.product_key(product_id)
     cache_value = cache_utils.read_value(cache_key)
-    if cache_value:
-        return ProductBrief(**cache_value)
+    if cache_value is not None:
+        try:
+            cached = ProductBrief.model_validate(cache_value)
+            if cached.id == product_id and cached.is_on_sale == 1 and cached.stock >= 0:
+                return cached
+        except ValidationError:
+            pass
+        cache_utils.delete(cache_key)
 
     record = db.query(Product).filter(Product.id == product_id, Product.is_on_sale == 1).first()
     if not record:
